@@ -5,7 +5,7 @@ use crate::decoder::AudioPacket;
 use shell_words::split;
 
 use std::io::{ErrorKind, Write};
-use std::process::{Child, Command, Stdio, exit};
+use std::process::{Child, Command, Stdio};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -71,7 +71,7 @@ impl Open for SubprocessSink {
             println!(
                 "\nUsage:\n\nOutput to a Subprocess:\n\n\t--backend subprocess --device {{shell_command}}\n"
             );
-            exit(0);
+            panic!("Subprocess backend help requested");
         }
 
         info!("Using SubprocessSink with format: {format:?}");

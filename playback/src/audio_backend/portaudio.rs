@@ -5,7 +5,6 @@ use crate::decoder::AudioPacket;
 use crate::{NUM_CHANNELS, SAMPLE_RATE};
 use portaudio_rs::device::{DeviceIndex, DeviceInfo, get_default_output_index};
 use portaudio_rs::stream::*;
-use std::process::exit;
 use std::time::Duration;
 
 pub enum PortAudioSink<'a> {
@@ -59,7 +58,7 @@ impl<'a> Open for PortAudioSink<'a> {
         let device_idx = match device.as_deref() {
             Some("?") => {
                 list_outputs();
-                exit(0)
+                panic!("PortAudio device listing requested")
             }
             Some(device) => find_output(device),
             None => get_default_output_index(),

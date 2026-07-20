@@ -6,7 +6,6 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     mem,
     pin::Pin,
-    process::exit,
     sync::Mutex,
     sync::{
         Arc,
@@ -737,10 +736,7 @@ impl PlayerState {
         match *self {
             Stopped | EndOfTrack { .. } | Paused { .. } | Loading { .. } => false,
             Playing { .. } => true,
-            Invalid => {
-                error!("PlayerState::is_playing in invalid state");
-                exit(1);
-            }
+            Invalid => panic!("PlayerState::is_playing in invalid state"),
         }
     }
 
@@ -766,10 +762,7 @@ impl PlayerState {
             | Playing {
                 ref mut decoder, ..
             } => Some(decoder),
-            Invalid => {
-                error!("PlayerState::decoder in invalid state");
-                exit(1);
-            }
+            Invalid => panic!("PlayerState::decoder in invalid state"),
         }
     }
 
@@ -805,10 +798,7 @@ impl PlayerState {
                     },
                 };
             }
-            _ => {
-                error!("Called playing_to_end_of_track in non-playing state: {new_state:?}");
-                exit(1);
-            }
+            _ => panic!("Called playing_to_end_of_track in non-playing state: {new_state:?}"),
         }
     }
 
@@ -847,10 +837,7 @@ impl PlayerState {
                     is_explicit,
                 };
             }
-            _ => {
-                error!("PlayerState::paused_to_playing in invalid state: {new_state:?}");
-                exit(1);
-            }
+            _ => panic!("PlayerState::paused_to_playing in invalid state: {new_state:?}"),
         }
     }
 
@@ -888,10 +875,7 @@ impl PlayerState {
                     is_explicit,
                 };
             }
-            _ => {
-                error!("PlayerState::playing_to_paused in invalid state: {new_state:?}");
-                exit(1);
-            }
+            _ => panic!("PlayerState::playing_to_paused in invalid state: {new_state:?}"),
         }
     }
 }
@@ -1365,8 +1349,7 @@ impl Future for PlayerInternal {
                                 start_playback,
                             );
                             if let PlayerState::Loading { .. } = self.state {
-                                error!("The state wasn't changed by start_playback()");
-                                exit(1);
+                                panic!("The state wasn't changed by start_playback()");
                             }
                         }
                         Poll::Ready(Err(e)) => {
@@ -1542,8 +1525,7 @@ impl Future for PlayerInternal {
                         }
                     }
                 } else {
-                    error!("PlayerInternal poll: Invalid PlayerState");
-                    exit(1);
+                    panic!("PlayerInternal poll: Invalid PlayerState");
                 };
             }
 
@@ -1620,10 +1602,7 @@ impl PlayerInternal {
                             callback(self.sink_status);
                         }
                     }
-                    Err(e) => {
-                        error!("{e}");
-                        exit(1);
-                    }
+                    Err(e) => panic!("Failed to stop audio sink: {e}"),
                 }
             }
             SinkStatus::TemporarilyClosed => {
@@ -1671,8 +1650,7 @@ impl PlayerInternal {
             }
             PlayerState::Stopped => (),
             PlayerState::Invalid => {
-                error!("PlayerInternal::handle_player_stop in invalid state");
-                exit(1);
+                panic!("PlayerInternal::handle_player_stop in invalid state")
             }
         }
     }
@@ -1856,8 +1834,7 @@ impl PlayerInternal {
                         play_request_id,
                     })
                 } else {
-                    error!("PlayerInternal handle_packet: Invalid PlayerState");
-                    exit(1);
+                    panic!("PlayerInternal handle_packet: Invalid PlayerState");
                 }
             }
         }

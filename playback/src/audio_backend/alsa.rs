@@ -6,7 +6,6 @@ use crate::{NUM_CHANNELS, SAMPLE_RATE};
 use alsa::device_name::HintIter;
 use alsa::pcm::{Access, Format, Frames, HwParams, PCM};
 use alsa::{Direction, ValueOr};
-use std::process::exit;
 use thiserror::Error;
 
 const MAX_BUFFER: Frames = (SAMPLE_RATE / 2) as Frames;
@@ -389,13 +388,8 @@ impl Open for AlsaSink {
     fn open(device: Option<String>, format: AudioFormat) -> Self {
         let name = match device.as_deref() {
             Some("?") => match list_compatible_devices() {
-                Ok(_) => {
-                    exit(0);
-                }
-                Err(e) => {
-                    error!("{e}");
-                    exit(1);
-                }
+                Ok(_) => panic!("ALSA device listing requested"),
+                Err(e) => panic!("Failed to list ALSA devices: {e}"),
             },
             Some(device) => device,
             None => "default",

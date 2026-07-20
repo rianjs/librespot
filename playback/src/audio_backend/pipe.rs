@@ -5,7 +5,6 @@ use crate::decoder::AudioPacket;
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::process::exit;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -47,7 +46,7 @@ impl Open for StdoutSink {
             println!(
                 "\nUsage:\n\nOutput to stdout:\n\n\t--backend pipe\n\nOutput to file:\n\n\t--backend pipe --device {{filename}}\n"
             );
-            exit(0);
+            panic!("Pipe backend help requested");
         }
 
         info!("Using StdoutSink (pipe) with format: {format:?}");

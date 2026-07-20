@@ -1,4 +1,3 @@
-use std::process::exit;
 use std::thread;
 use std::time::Duration;
 
@@ -148,13 +147,10 @@ fn create_sink(
     format: AudioFormat,
 ) -> Result<(rodio::Sink, rodio::OutputStream), RodioError> {
     let cpal_device = match device.as_deref() {
-        Some("?") => match list_outputs(host) {
-            Ok(()) => exit(0),
-            Err(e) => {
-                error!("{e}");
-                exit(1);
-            }
-        },
+        Some("?") => {
+            list_outputs(host)?;
+            return Err(RodioError::DeviceNotAvailable("?".to_string()));
+        }
         Some(device_name) => {
             // Ignore devices for which getting name fails, or format doesn't match
             host.output_devices()?
