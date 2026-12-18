@@ -24,6 +24,10 @@ pub trait Open {
 }
 
 pub trait Sink {
+    /// Drop queued samples on explicit replacement, without closing the device.
+    /// Backends without a discard operation keep their usual load behavior.
+    fn discard_pending(&mut self) {}
+
     fn start(&mut self) -> SinkResult<()> {
         Ok(())
     }

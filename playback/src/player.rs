@@ -100,6 +100,7 @@ static PLAYER_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 enum PlayerCommand {
     Load {
+        replace_buffer: bool,
         track_id: SpotifyUri,
         play: bool,
         position_ms: u32,
@@ -542,6 +543,18 @@ impl Player {
 
     pub fn load(&self, track_id: SpotifyUri, start_playing: bool, position_ms: u32) {
         self.command(PlayerCommand::Load {
+            replace_buffer: false,
+            track_id,
+            play: start_playing,
+            position_ms,
+        });
+    }
+
+    /// Explicit user selection. Discard pending output from the previous
+    /// track, even if the next track is preloaded. For gapless advance use load.
+    pub fn load_replacing(&self, track_id: SpotifyUri, start_playing: bool, position_ms: u32) {
+        self.command(PlayerCommand::Load {
+            replace_buffer: true,
             track_id,
             play: start_playing,
             position_ms,
@@ -2253,10 +2266,16 @@ impl PlayerInternal {
         debug!("command={cmd:?}");
         match cmd {
             PlayerCommand::Load {
+                replace_buffer,
                 track_id,
                 play,
                 position_ms,
-            } => self.handle_command_load(track_id, None, play, position_ms)?,
+            } => {
+                if replace_buffer {
+                    self.sink.discard_pending();
+                }
+                self.handle_command_load(track_id, None, play, position_ms)?;
+            }
 
             PlayerCommand::Preload { track_id } => self.handle_command_preload(track_id),
 
@@ -2642,5 +2661,24 @@ mod tests {
         assert!(retry_cached_decode(true, true));
         assert!(!retry_cached_decode(false, true));
         assert!(!retry_cached_decode(false, false));
+    }
+
+    #[test]
+    fn only_explicit_replacement_discards_the_output_tail() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let player = Player {
+            commands: Some(tx),
+            thread_handle: None,
+        };
+        let uri = SpotifyUri::from_uri("spotify:track:0000000000000000000001").unwrap();
+        player.load(uri.clone(), true, 0);
+        player.load_replacing(uri.clone(), true, 0);
+        player.load(uri, true, 0);
+        for expected in [false, true, false] {
+            let PlayerCommand::Load { replace_buffer, .. } = rx.try_recv().unwrap() else {
+                panic!("expected a load");
+            };
+            assert_eq!(replace_buffer, expected);
+        }
     }
 }

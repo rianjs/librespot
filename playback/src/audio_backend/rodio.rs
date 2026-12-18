@@ -225,6 +225,12 @@ pub fn open(host: cpal::Host, device: Option<String>, format: AudioFormat) -> Ro
 }
 
 impl Sink for RodioSink {
+    fn discard_pending(&mut self) {
+        // Unlike Sink::stop below, rodio's stop skips queued sources. The
+        // same mixer accepts the next append and preserves pause and volume.
+        self.rodio_sink.stop();
+    }
+
     fn start(&mut self) -> SinkResult<()> {
         self.rodio_sink.play();
         Ok(())
