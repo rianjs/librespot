@@ -76,6 +76,7 @@ struct PlayerInternal {
     state: PlayerState,
     preload: PlayerPreload,
     sink: Box<dyn Sink>,
+    drain_timer: Option<Pin<Box<tokio::time::Sleep>>>,
     sink_status: SinkStatus,
     sink_event_callback: Option<SinkEventCallback>,
     volume_getter: Box<dyn VolumeGetter + Send>,
@@ -492,6 +493,7 @@ impl Player {
                 state: PlayerState::Stopped,
                 preload: PlayerPreload::None,
                 sink: sink_builder(),
+                drain_timer: None,
                 sink_status: SinkStatus::Closed,
                 sink_event_callback: None,
                 volume_getter,
@@ -1320,6 +1322,19 @@ impl PlayerTrackLoader {
     }
 }
 
+// Keep a single timer per player. Incoming commands must not postpone the
+// next capacity check by restarting the interval on every wake.
+fn poll_drain_timer(
+    timer: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    cx: &mut Context<'_>,
+) -> Poll<()> {
+    let interval = Duration::from_millis(10);
+    let timer = timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(interval)));
+    std::task::ready!(timer.as_mut().poll(cx));
+    timer.as_mut().reset(tokio::time::Instant::now() + interval);
+    Poll::Ready(())
+}
+
 impl Future for PlayerInternal {
     type Output = ();
 
@@ -1422,6 +1437,19 @@ impl Future for PlayerInternal {
                     }
                     Poll::Pending => (),
                 }
+            }
+
+            // A full sink only blocks decoding. A pending command receiver
+            // wakes this task immediately, independently of the drain timer.
+            if self.state.is_playing() && self.sink.is_full() {
+                if !all_futures_completed_or_not_ready {
+                    // poll_recv returned a command. Poll again to register a waker.
+                    continue;
+                }
+                if poll_drain_timer(&mut self.drain_timer, cx).is_pending() {
+                    return Poll::Pending;
+                }
+                continue;
             }
 
             if self.state.is_playing() {
@@ -2654,6 +2682,39 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_sink_can_wake_for_commands_and_reuse_its_drain_timer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut timer = None;
+            struct CountWake(AtomicUsize);
+            impl std::task::Wake for CountWake {
+                fn wake(self: Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+            let waker = std::task::Waker::from(wakes.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(rx.poll_recv(&mut cx).is_pending());
+            assert!(poll_drain_timer(&mut timer, &mut cx).is_pending());
+            let deadline = timer.as_ref().unwrap().deadline();
+            tx.send(PlayerCommand::Pause).unwrap();
+            assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+            assert!(matches!(
+                rx.poll_recv(&mut cx),
+                Poll::Ready(Some(PlayerCommand::Pause))
+            ));
+            assert_eq!(timer.as_ref().unwrap().deadline(), deadline);
+            std::future::poll_fn(|cx| poll_drain_timer(&mut timer, cx)).await;
+            assert!(timer.unwrap().deadline() > deadline);
+        });
+    }
 
     #[test]
     fn failed_decode_can_only_evict_a_cache_hit_with_a_key() {

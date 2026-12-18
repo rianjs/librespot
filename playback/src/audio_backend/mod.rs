@@ -24,6 +24,11 @@ pub trait Open {
 }
 
 pub trait Sink {
+    /// The player can service commands while waiting for space before decoding.
+    fn is_full(&self) -> bool {
+        false
+    }
+
     /// Drop queued samples on explicit replacement, without closing the device.
     /// Backends without a discard operation keep their usual load behavior.
     fn discard_pending(&mut self) {}

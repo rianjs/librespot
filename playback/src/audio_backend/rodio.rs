@@ -225,6 +225,11 @@ pub fn open(host: cpal::Host, device: Option<String>, format: AudioFormat) -> Ro
 }
 
 impl Sink for RodioSink {
+    fn is_full(&self) -> bool {
+        // About half a second at the typical packet size of 1628 samples.
+        self.rodio_sink.len() >= 27
+    }
+
     fn discard_pending(&mut self) {
         // Unlike Sink::stop below, rodio's stop skips queued sources. The
         // same mixer accepts the next append and preserves pause and volume.
@@ -243,6 +248,10 @@ impl Sink for RodioSink {
     }
 
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
+        // Direct callers without a player loop still need bounded writes.
+        while self.is_full() {
+            thread::sleep(Duration::from_millis(10));
+        }
         let samples = packet
             .samples()
             .map_err(|e| RodioError::Samples(e.to_string()))?;
@@ -254,13 +263,6 @@ impl Sink for RodioSink {
         );
         self.rodio_sink.append(source);
 
-        // Chunk sizes seem to be about 256 to 3000 ish items long.
-        // Assuming they're on average 1628 then a half second buffer is:
-        // 44100 elements --> about 27 chunks
-        while self.rodio_sink.len() > 26 {
-            // sleep and wait for rodio to drain a bit
-            thread::sleep(Duration::from_millis(10));
-        }
         Ok(())
     }
 }
