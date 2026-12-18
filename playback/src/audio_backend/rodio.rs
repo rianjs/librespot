@@ -73,6 +73,7 @@ impl From<cpal::SupportedStreamConfigsError> for RodioError {
 pub struct RodioSink {
     rodio_sink: rodio::Sink,
     _stream: rodio::OutputStream,
+    discarding: bool,
 }
 
 fn list_formats(device: &cpal::Device) {
@@ -221,19 +222,23 @@ pub fn open(host: cpal::Host, device: Option<String>, format: AudioFormat) -> Ro
     RodioSink {
         rodio_sink: sink,
         _stream: stream,
+        discarding: false,
     }
 }
 
 impl Sink for RodioSink {
     fn is_full(&self) -> bool {
         // About half a second at the typical packet size of 1628 samples.
-        self.rodio_sink.len() >= 27
+        !self.discarding && self.rodio_sink.len() >= 27
     }
 
     fn discard_pending(&mut self) {
         // Unlike Sink::stop below, rodio's stop skips queued sources. The
         // same mixer accepts the next append and preserves pause and volume.
         self.rodio_sink.stop();
+        // The stopped queue can still report all its old packets. Rodio's
+        // next append waits for their removal and restarts the same sink.
+        self.discarding = true;
     }
 
     fn start(&mut self) -> SinkResult<()> {
@@ -262,6 +267,7 @@ impl Sink for RodioSink {
             samples_f32,
         );
         self.rodio_sink.append(source);
+        self.discarding = false;
 
         Ok(())
     }
