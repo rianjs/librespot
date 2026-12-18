@@ -886,6 +886,12 @@ struct PlayerTrackLoader {
     local_file_lookup: Arc<LocalFileLookup>,
 }
 
+// The unencrypted fallback can fail on perfectly valid ciphertext when
+// the key service is unavailable. Retrying the download cannot fix that.
+fn retry_cached_decode(is_cached: bool, key_available: bool) -> bool {
+    is_cached && key_available
+}
+
 impl PlayerTrackLoader {
     async fn find_available_alternative(&self, audio_item: AudioItem) -> Option<AudioItem> {
         if let Err(e) = audio_item.availability {
@@ -1068,6 +1074,7 @@ impl PlayerTrackLoader {
                 }
             };
 
+            let key_available = key.is_some();
             let mut decrypted_file = AudioDecrypt::new(key, encrypted_file);
 
             let is_ogg_vorbis = AudioFiles::is_ogg_vorbis(format);
@@ -1125,7 +1132,7 @@ impl PlayerTrackLoader {
 
             let mut decoder = match decoder_type {
                 Ok(decoder) => decoder,
-                Err(e) if is_cached => {
+                Err(e) if retry_cached_decode(is_cached, key_available) => {
                     warn!("Unable to read cached audio file: {e}. Trying to download it.");
 
                     match self.session.cache() {
@@ -2622,5 +2629,18 @@ where
 
     fn byte_len(&self) -> Option<u64> {
         Some(self.length)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_decode_can_only_evict_a_cache_hit_with_a_key() {
+        assert!(!retry_cached_decode(true, false));
+        assert!(retry_cached_decode(true, true));
+        assert!(!retry_cached_decode(false, true));
+        assert!(!retry_cached_decode(false, false));
     }
 }
