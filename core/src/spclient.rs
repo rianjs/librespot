@@ -1,6 +1,7 @@
 use std::{
+    collections::VecDeque,
     fmt::Write,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::config::{OS, os_version};
@@ -46,6 +47,38 @@ component! {
         accesspoint: Option<SocketAddress> = None,
         strategy: RequestStrategy = RequestStrategy::default(),
         client_token: Option<Token> = None,
+        tracks: TrackCache = TrackCache::default(),
+    }
+}
+
+// Store raw responses so each playback still evaluates current availability,
+// restrictions and explicit-content preferences. Never store audio keys.
+#[derive(Default)]
+struct TrackCache(VecDeque<(SpotifyId, Instant, Bytes)>);
+
+impl TrackCache {
+    fn expiry(start: Instant, cap: Duration, batch_secs: i64, item_secs: i64) -> Option<Instant> {
+        let seconds = u64::try_from(batch_secs.min(item_secs)).ok()?;
+        let ttl = cap.min(Duration::from_secs(seconds));
+        if ttl.is_zero() {
+            return None;
+        }
+        start.checked_add(ttl)
+    }
+
+    fn get(&self, id: SpotifyId, now: Instant) -> Option<Bytes> {
+        self.0
+            .iter()
+            .find(|(key, expires, _)| *key == id && now < *expires)
+            .map(|(_, _, bytes)| bytes.clone())
+    }
+
+    fn insert(&mut self, id: SpotifyId, expires: Instant, bytes: Bytes) {
+        self.0.retain(|(key, _, _)| *key != id);
+        if self.0.len() == 32 {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, expires, bytes));
     }
 }
 
@@ -593,6 +626,22 @@ impl SpClient {
     }
 
     pub async fn get_metadata(&self, kind: ExtensionKind, id: &SpotifyUri) -> SpClientResult {
+        let cache = match (kind, id) {
+            (ExtensionKind::TRACK_V4, SpotifyUri::Track { id }) => {
+                let session = self.session();
+                let ttl = session.config().track_metadata_ttl;
+                if ttl.is_zero() || session.is_invalid() {
+                    None
+                } else {
+                    let now = Instant::now();
+                    if let Some(hit) = self.lock(|inner| inner.tracks.get(*id, now)) {
+                        return Ok(hit);
+                    }
+                    Some((*id, now, ttl))
+                }
+            }
+            _ => None,
+        };
         let req = BatchedEntityRequest {
             entity_request: vec![EntityRequest {
                 entity_uri: id.to_uri()?,
@@ -616,10 +665,37 @@ impl SpClient {
             .pop()
             .ok_or(SpClientError::ExpectedEntry("extension_data"))?;
 
-        match data.extension_data.take() {
-            None => Err(SpClientError::ExpectedEntry("data").into()),
-            Some(data) => Ok(Bytes::from(data.value)),
+        let bytes = Bytes::from(
+            data.extension_data
+                .take()
+                .ok_or(SpClientError::ExpectedEntry("data"))?
+                .value,
+        );
+        if let (Some((key, started, limit)), Some(batch), Some(item)) = (
+            cache,
+            extended_metadata.header.as_ref(),
+            data.header.as_ref(),
+        ) {
+            let Some(expires) = TrackCache::expiry(
+                started,
+                limit,
+                batch.cache_ttl_in_seconds,
+                item.cache_ttl_in_seconds,
+            ) else {
+                return Ok(bytes);
+            };
+            if batch.provider_error_status == 200
+                && item.status_code == 200
+                && extended_metadata.extension_kind == EnumOrUnknown::new(kind)
+                && data.entity_uri == id.to_uri()?
+                && bytes.len() <= 64 * 1024
+                && crate::protocol::metadata::Track::parse_from_bytes(&bytes)
+                    .is_ok_and(|track| track.gid() == key.to_raw())
+            {
+                self.lock(|inner| inner.tracks.insert(key, expires, bytes.clone()));
+            }
         }
+        Ok(bytes)
     }
 
     pub async fn get_track_metadata(&self, track_uri: &SpotifyUri) -> SpClientResult {
@@ -956,5 +1032,40 @@ impl SpClient {
             &NO_METRICS_AND_SALT,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_expiry_requires_both_online_lifetimes_and_caps_the_shorter_one() {
+        let now = Instant::now();
+        let expiry =
+            |cap, batch, item| TrackCache::expiry(now, Duration::from_secs(cap), batch, item);
+        for (cap, batch, item) in [(0, 10, 20), (30, 0, 10), (30, 10, -1)] {
+            assert_eq!(expiry(cap, batch, item), None);
+        }
+        for (cap, batch, item) in [(5, 10, 20), (20, 5, 10), (20, 10, 5)] {
+            assert_eq!(expiry(cap, batch, item), Some(now + Duration::from_secs(5)));
+        }
+    }
+
+    #[test]
+    fn track_cache_is_bounded_and_hits_do_not_extend_expiry() {
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(1);
+        let mut cache = TrackCache::default();
+        let key = |id| SpotifyId { id };
+        for i in 0..33 {
+            cache.insert(key(i), expires, Bytes::from_static(b"first"));
+        }
+        assert_eq!(cache.get(key(0), now), None);
+        cache.insert(key(1), expires, Bytes::from_static(b"updated"));
+        assert_eq!(cache.0.len(), 32);
+        assert_eq!(cache.get(key(1), now).unwrap().as_ref(), b"updated");
+        assert_eq!(cache.get(key(1), expires), None);
+        assert_eq!(TrackCache::default().get(key(1), now), None);
     }
 }

@@ -29,6 +29,8 @@ pub struct SessionConfig {
     pub ap_port: Option<u16>,
     pub tmp_dir: PathBuf,
     pub autoplay: Option<bool>,
+    /// Upper bound on online track metadata reuse within this session. Zero disables reuse.
+    pub track_metadata_ttl: std::time::Duration,
 }
 
 impl SessionConfig {
@@ -48,6 +50,7 @@ impl SessionConfig {
             ap_port: None,
             tmp_dir: std::env::temp_dir(),
             autoplay: None,
+            track_metadata_ttl: std::time::Duration::ZERO,
         }
     }
 }
