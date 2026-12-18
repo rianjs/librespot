@@ -2426,8 +2426,16 @@ impl PlayerInternal {
     }
 
     fn send_event(&mut self, event: PlayerEvent) {
+        // Give the last listener the original event. TrackChanged and
+        // SetQueue can own substantial metadata.
+        let Some(last) = self.event_senders.pop() else {
+            return;
+        };
         self.event_senders
             .retain(|sender| sender.send(event.clone()).is_ok());
+        if last.send(event).is_ok() {
+            self.event_senders.push(last);
+        }
     }
 
     fn load_track(
