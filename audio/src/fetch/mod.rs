@@ -237,6 +237,8 @@ impl StreamLoaderController {
             }
             range.length = wait.min(range.length);
             let download_timeout = AudioFetchParams::get().download_timeout;
+            let mut failures = download_status.failures;
+            let mut retried = false;
 
             while range.length
                 > download_status
@@ -253,14 +255,19 @@ impl StreamLoaderController {
                     return Err(AudioFileError::WaitTimeout.into());
                 }
 
-                if range.length
-                    > (download_status
-                        .requested
-                        .contained_length_from_value(range.start))
-                {
-                    // For some reason, the requested range is neither downloaded nor requested.
-                    // This could be due to a network error. Request it again.
-                    self.fetch(range);
+                if failures != download_status.failures {
+                    failures = download_status.failures;
+                    if range.length
+                        > download_status
+                            .requested
+                            .contained_length_from_value(range.start)
+                    {
+                        if retried {
+                            return Err(Error::unavailable("audio range retry failed"));
+                        }
+                        retried = true;
+                        self.fetch(range);
+                    }
                 }
             }
         }
@@ -320,6 +327,7 @@ pub struct AudioFileStreaming {
 struct AudioFileDownloadStatus {
     // Includes downloaded bytes. Only the unreceived suffix is removed on error.
     requested: RangeSet,
+    failures: u64,
     downloaded: RangeSet,
 }
 
@@ -528,6 +536,7 @@ impl AudioFileStreaming {
             bytes_per_second,
             cond: Condvar::new(),
             download_status: Mutex::new(AudioFileDownloadStatus {
+                failures: 0,
                 requested: RangeSet::new(),
                 downloaded: RangeSet::new(),
             }),
@@ -610,6 +619,8 @@ impl Read for AudioFileStreaming {
         }
 
         let download_timeout = AudioFetchParams::get().download_timeout;
+        let mut failures = download_status.failures;
+        let mut retried = false;
         while !download_status.downloaded.contains(offset) {
             let (new_download_status, wait_result) = self
                 .shared
@@ -623,6 +634,23 @@ impl Read for AudioFileStreaming {
                     io::ErrorKind::TimedOut,
                     Error::deadline_exceeded(AudioFileError::WaitTimeout),
                 ));
+            }
+            // Only retry a released range. Ordinary progress notifications may
+            // arrive before our original command reaches the loader.
+            if failures != download_status.failures {
+                failures = download_status.failures;
+                if !download_status.requested.contains(offset) {
+                    if retried {
+                        return Err(io::Error::other("audio range retry failed"));
+                    }
+                    retried = true;
+                    self.stream_loader_command_tx
+                        .send(StreamLoaderCommand::Fetch(Range::new(
+                            offset,
+                            length_to_request,
+                        )))
+                        .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))?;
+                }
             }
         }
         let available_length = download_status
@@ -726,6 +754,7 @@ mod tests {
                 bytes_per_second: 20000,
                 cond: Condvar::new(),
                 download_status: Mutex::new(AudioFileDownloadStatus {
+                    failures: 0,
                     requested: downloaded.clone(),
                     downloaded,
                 }),
@@ -754,6 +783,50 @@ mod tests {
         headers.insert(CONTENT_RANGE, "bytes 5-7/8".parse().unwrap());
         let (span, total) = content_range(&headers).unwrap();
         assert_eq!((span.start, span.length, total), (5, 3, 8));
+    }
+
+    #[test]
+    fn interrupted_reads_retry_only_the_missing_suffix_once() {
+        for recover in [true, false] {
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(b"abcd").unwrap();
+            let mut reader = stream(&file, 4);
+            reader.seek(SeekFrom::Start(2)).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            reader.stream_loader_command_tx = tx;
+            let shared = reader.shared.clone();
+            let tail = Range::new(2, 2);
+            {
+                let mut status = shared.download_status.lock().unwrap();
+                status.downloaded.subtract_range(&tail);
+                status.requested.subtract_range(&tail);
+            }
+            let worker = std::thread::spawn(move || {
+                for attempt in 0..2 {
+                    let Some(StreamLoaderCommand::Fetch(range)) = rx.blocking_recv() else {
+                        panic!("expected range request")
+                    };
+                    assert_eq!((range.start, range.length), (2, 2));
+                    let mut status = shared.download_status.lock().unwrap();
+                    if recover && attempt == 1 {
+                        status.requested.add_range(&range);
+                        status.downloaded.add_range(&range);
+                    } else {
+                        status.failures += 1;
+                    }
+                    shared.cond.notify_all();
+                }
+                assert!(rx.blocking_recv().is_none());
+            });
+            let mut buf = [0; 2];
+            let result = reader.read_exact(&mut buf);
+            drop(reader);
+            worker.join().unwrap();
+            assert_eq!(result.is_ok(), recover);
+            if recover {
+                assert_eq!(&buf, b"cd");
+            }
+        }
     }
 
     #[test]

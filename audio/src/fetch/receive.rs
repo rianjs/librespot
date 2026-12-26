@@ -199,6 +199,7 @@ async fn download(
                 .lock()
                 .expect(DOWNLOAD_STATUS_POISON_MSG);
             download_status.requested.subtract_range(&missing_range);
+            download_status.failures = download_status.failures.wrapping_add(1);
             shared.cond.notify_all();
         }
     }
