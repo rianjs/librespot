@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use hyper::StatusCode;
@@ -37,10 +37,78 @@ const DOWNLOAD_STATUS_POISON_MSG: &str = "audio download status mutex should not
 
 async fn receive_data(
     shared: Arc<AudioFileShared>,
-    file_data_tx: mpsc::UnboundedSender<ReceivedData>,
+    file_data_tx: mpsc::Sender<ReceivedData>,
+    request: StreamingRequest,
+) -> AudioFileResult {
+    // Cancel queued requests, headers, backoff and body reads on track changes.
+    tokio::select! {
+        biased;
+        _ = file_data_tx.closed() => Ok(()),
+        result = download(shared, &file_data_tx, request) => result,
+    }
+}
+
+async fn receive_body(
+    mut frames: impl futures_util::Stream<Item = Result<Bytes, hyper::Error>> + Unpin,
+    tx: &mpsc::Sender<ReceivedData>,
+    start: usize,
+    length: usize,
+    published: &mut usize,
+) -> AudioFileResult {
+    // Forward the first frame immediately, then batch small network fragments.
+    // Keep the final batch until clean EOF so a failed response cannot seal the cache.
+    let mut pending = BytesMut::new();
+    while let Some(frame) = frames.next().await {
+        let mut frame = frame?;
+        if frame.len() > length - *published - pending.len() {
+            return Err(Error::data_loss("oversized audio range"));
+        }
+        while !frame.is_empty() {
+            let target = if *published < 32 * 1024 {
+                16 * 1024
+            } else {
+                64 * 1024
+            };
+            let count = frame.len().min(target - pending.len());
+            let chunk = frame.split_to(count);
+            let data = if pending.is_empty()
+                && (*published == 0 || count == target)
+                && *published + count < length
+            {
+                chunk
+            } else {
+                pending.extend_from_slice(&chunk);
+                if pending.len() < target || *published + pending.len() == length {
+                    continue;
+                }
+                pending.split().freeze()
+            };
+            let offset = start + *published;
+            let size = data.len();
+            tx.send(ReceivedData::Data(PartialFileData { offset, data }))
+                .await?;
+            *published += size;
+        }
+    }
+    if *published + pending.len() != length {
+        return Err(Error::data_loss("truncated audio range"));
+    }
+    if !pending.is_empty() {
+        tx.send(ReceivedData::Data(PartialFileData {
+            offset: start + *published,
+            data: pending.freeze(),
+        }))
+        .await?;
+        *published = length;
+    }
+    Ok(())
+}
+
+async fn download(
+    shared: Arc<AudioFileShared>,
+    file_data_tx: &mpsc::Sender<ReceivedData>,
     mut request: StreamingRequest,
 ) -> AudioFileResult {
-    let mut offset = request.offset;
     let mut actual_length = 0;
 
     let permit = shared.download_slots.acquire().await?;
@@ -49,7 +117,7 @@ async fn receive_data(
     let mut measure_ping_time = true;
     let mut measure_throughput = true;
 
-    let result: Result<_, Error> = loop {
+    let result: Result<_, Error> = 'response: {
         let response = match request.initial_response.take() {
             Some(data) => {
                 // the request was already made outside of this function
@@ -60,15 +128,8 @@ async fn receive_data(
             }
             None => match request.streamer.next().await {
                 Some(Ok(response)) => response,
-                Some(Err(e)) => break Err(e.into()),
-                None => {
-                    if actual_length != request.length {
-                        let msg = format!("did not expect body to contain {actual_length} bytes");
-                        break Err(Error::data_loss(msg));
-                    }
-
-                    break Ok(());
-                }
+                Some(Err(e)) => break 'response Err(e.into()),
+                None => break 'response Err(AudioFileError::NoData.into()),
             },
         };
 
@@ -76,8 +137,9 @@ async fn receive_data(
             let duration = Instant::now().duration_since(request_time);
             // may be zero if we are handling an initial response
             if duration.as_millis() > 0 {
-                file_data_tx.send(ReceivedData::ResponseTime(duration))?;
-                measure_ping_time = false;
+                file_data_tx
+                    .send(ReceivedData::ResponseTime(duration))
+                    .await?;
             }
         }
 
@@ -95,20 +157,17 @@ async fn receive_data(
                 }
             }
 
-            break Err(AudioFileError::StatusCode(code).into());
+            break 'response Err(AudioFileError::StatusCode(code).into());
         }
 
-        let body = response.into_body();
-        let data = match body.collect().await.map(|b| b.to_bytes()) {
-            Ok(bytes) => bytes,
-            Err(e) => break Err(e.into()),
-        };
-
-        let data_size = data.len();
-        file_data_tx.send(ReceivedData::Data(PartialFileData { offset, data }))?;
-
-        actual_length += data_size;
-        offset += data_size;
+        receive_body(
+            response.into_body().into_data_stream(),
+            file_data_tx,
+            request.offset,
+            request.length,
+            &mut actual_length,
+        )
+        .await
     };
 
     drop(request.streamer);
@@ -117,14 +176,16 @@ async fn receive_data(
         let duration = Instant::now().duration_since(request_time).as_millis();
         if actual_length > 0 && duration > 0 {
             let throughput = ONE_SECOND.as_millis() as usize * actual_length / duration as usize;
-            file_data_tx.send(ReceivedData::Throughput(throughput))?;
+            file_data_tx
+                .send(ReceivedData::Throughput(throughput))
+                .await?;
         }
     }
 
     let bytes_remaining = request.length - actual_length;
     if bytes_remaining > 0 {
         {
-            let missing_range = Range::new(offset, bytes_remaining);
+            let missing_range = Range::new(request.offset + actual_length, bytes_remaining);
             let mut download_status = shared
                 .download_status
                 .lock()
@@ -152,7 +213,7 @@ struct AudioFileFetch {
     shared: Arc<AudioFileShared>,
     output: Option<NamedTempFile>,
 
-    file_data_tx: mpsc::UnboundedSender<ReceivedData>,
+    file_data_tx: mpsc::Sender<ReceivedData>,
     complete_tx: Option<oneshot::Sender<NamedTempFile>>,
     network_response_times: Vec<Duration>,
 
@@ -422,7 +483,7 @@ pub(super) async fn audio_file_fetch(
     mut stream_loader_command_rx: mpsc::UnboundedReceiver<StreamLoaderCommand>,
     complete_tx: oneshot::Sender<NamedTempFile>,
 ) -> AudioFileResult {
-    let (file_data_tx, mut file_data_rx) = mpsc::unbounded_channel();
+    let (file_data_tx, mut file_data_rx) = mpsc::channel(4);
 
     {
         let requested_range = Range::new(initial_request.offset, initial_request.length);
@@ -510,4 +571,60 @@ pub(super) async fn audio_file_fetch(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::stream;
+
+    #[tokio::test]
+    async fn progressive_ranges_are_contiguous_and_bounded() {
+        for fragment in [1, 8192, 65536, 200000] {
+            let input: Vec<u8> = (0..200000).map(|i| i as u8).collect();
+            let frames = stream::iter(
+                input
+                    .chunks(fragment)
+                    .map(|slice| Ok(Bytes::copy_from_slice(slice))),
+            );
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut published = 0;
+            let producer = async {
+                receive_body(frames, &tx, 97, input.len(), &mut published)
+                    .await
+                    .unwrap();
+                drop(tx);
+            };
+            let consumer = async {
+                let mut received = 0;
+                while let Some(ReceivedData::Data(part)) = rx.recv().await {
+                    assert_eq!(part.offset, 97 + received);
+                    assert!(part.data.len() <= 65536);
+                    assert_eq!(&input[received..received + part.data.len()], &part.data[..]);
+                    received += part.data.len();
+                }
+                assert_eq!(received, input.len());
+            };
+            tokio::join!(producer, consumer);
+            assert_eq!(published, input.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_overlong_ranges_cannot_complete_the_cache() {
+        for tail in [vec![], vec![2], vec![2, 3, 4], vec![2, 3, 4, 5]] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut published = 0;
+            let mut frames = vec![Ok(Bytes::from_static(&[1]))];
+            frames.extend(tail.into_iter().map(|byte| Ok(Bytes::from(vec![byte]))));
+            assert!(
+                receive_body(stream::iter(frames), &tx, 0, 3, &mut published)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(published, 1);
+            assert!(matches!(rx.try_recv(), Ok(ReceivedData::Data(_))));
+            assert!(rx.try_recv().is_err());
+        }
+    }
 }
