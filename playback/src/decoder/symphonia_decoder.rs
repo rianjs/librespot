@@ -1,7 +1,7 @@
 use std::{io, time::Duration};
 
 use symphonia::core::{
-    audio::SampleBuffer,
+    audio::{AudioBufferRef, SampleBuffer, Signal},
     codecs::{Decoder, DecoderOptions},
     errors::Error,
     formats::{FormatOptions, SeekMode, SeekTo},
@@ -189,6 +189,14 @@ impl SymphoniaDecoder {
     }
 }
 
+fn interleave(left: &[f32], right: &[f32], out: &mut Vec<f64>) {
+    out.extend(
+        left.iter()
+            .zip(right)
+            .flat_map(|(&l, &r)| [f64::from(l), f64::from(r)]),
+    );
+}
+
 impl AudioDecoder for SymphoniaDecoder {
     fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError> {
         // "Saturate" the position_ms to the duration of the track if it exceeds it.
@@ -243,6 +251,16 @@ impl AudioDecoder for SymphoniaDecoder {
 
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
+                    // Vorbis and MP3 yield planar f32. Interleave directly into the
+                    // outgoing packet, keeping the general conversion for e.g. FLAC.
+                    if let AudioBufferRef::F32(ref channels) = decoded {
+                        if channels.spec().channels.count() == 2 {
+                            let mut samples = Vec::with_capacity(channels.frames() * 2);
+                            interleave(channels.chan(0), channels.chan(1), &mut samples);
+                            return Ok(Some((packet_position, AudioPacket::Samples(samples))));
+                        }
+                    }
+
                     let sample_buffer = match self.sample_buffer.as_mut() {
                         Some(buffer) => buffer,
                         None => {
@@ -267,5 +285,16 @@ impl AudioDecoder for SymphoniaDecoder {
                 Err(err) => return Err(err.into()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stereo_conversion_preserves_order_sign_and_headroom() {
+        let mut samples = Vec::new();
+        super::interleave(&[0.25, -0.0, 1.5], &[-0.5, 1.0, -1.25], &mut samples);
+        assert_eq!(samples, [0.25, -0.5, -0.0, 1.0, 1.5, -1.25]);
+        assert!(samples[2].is_sign_negative());
     }
 }
