@@ -233,6 +233,16 @@ impl AudioDecoder for SymphoniaDecoder {
     }
 
     fn next_packet(&mut self) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>> {
+        let mut buffer = std::mem::take(&mut self.recycled);
+        let result = self.next_packet_with_buffer(&mut buffer);
+        self.recycled = buffer;
+        result
+    }
+
+    fn next_packet_with_buffer(
+        &mut self,
+        buffer: &mut Vec<f64>,
+    ) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>> {
         let mut skipped = false;
 
         loop {
@@ -262,7 +272,7 @@ impl AudioDecoder for SymphoniaDecoder {
                     // outgoing packet, keeping the general conversion for e.g. FLAC.
                     if let AudioBufferRef::F32(ref channels) = decoded {
                         if channels.spec().channels.count() == 2 {
-                            let mut samples = std::mem::take(&mut self.recycled);
+                            let mut samples = std::mem::take(buffer);
                             interleave(channels.chan(0), channels.chan(1), &mut samples);
                             return Ok(Some((packet_position, AudioPacket::Samples(samples))));
                         }
@@ -278,7 +288,7 @@ impl AudioDecoder for SymphoniaDecoder {
                     };
 
                     sample_buffer.copy_interleaved_ref(decoded);
-                    let mut samples = std::mem::take(&mut self.recycled);
+                    let mut samples = std::mem::take(buffer);
                     samples.clear();
                     samples.extend_from_slice(sample_buffer.samples());
                     let samples = AudioPacket::Samples(samples);

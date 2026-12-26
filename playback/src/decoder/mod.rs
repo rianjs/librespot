@@ -78,6 +78,15 @@ pub trait AudioDecoder {
     fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError>;
     fn next_packet(&mut self) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>>;
 
+    /// Borrow player-owned scratch space for the next PCM packet. Decoders
+    /// may leave it untouched, including at end of stream.
+    fn next_packet_with_buffer(
+        &mut self,
+        _buffer: &mut Vec<f64>,
+    ) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>> {
+        self.next_packet()
+    }
+
     /// Reuse PCM storage returned by a synchronous sink. Other decoders
     /// (including passthrough) can ignore this hint.
     fn recycle_samples(&mut self, _samples: Vec<f64>) {}

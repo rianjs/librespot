@@ -71,6 +71,9 @@ struct PlayerInternal {
     state: PlayerState,
     preload: PlayerPreload,
     sink: Box<dyn Sink>,
+    // Only storage returned by the sink crosses track boundaries. Codec
+    // state and samples belonging to the previous track never do.
+    packet_buffer: Vec<f64>,
     drain_timer: Option<Pin<Box<tokio::time::Sleep>>>,
     sink_status: SinkStatus,
     sink_event_callback: Option<SinkEventCallback>,
@@ -487,6 +490,7 @@ impl Player {
                 state: PlayerState::Stopped,
                 preload: PlayerPreload::None,
                 sink: sink_builder(),
+                packet_buffer: Vec::new(),
                 drain_timer: None,
                 sink_status: SinkStatus::Closed,
                 sink_event_callback: None,
@@ -1563,6 +1567,7 @@ impl Future for PlayerInternal {
 
             if self.state.is_playing() {
                 self.ensure_sink_running();
+                let player = &mut *self;
 
                 if let PlayerState::Playing {
                     ref track_id,
@@ -1572,10 +1577,10 @@ impl Future for PlayerInternal {
                     ref mut stream_position_ms,
                     ref mut reported_nominal_start_time,
                     ..
-                } = self.state
+                } = player.state
                 {
                     let track_id = track_id.clone();
-                    match decoder.next_packet() {
+                    match decoder.next_packet_with_buffer(&mut player.packet_buffer) {
                         Ok(result) => {
                             if let Some((ref packet_position, ref packet)) = result {
                                 let new_stream_position_ms = packet_position.position_ms;
@@ -1803,6 +1808,7 @@ impl PlayerInternal {
                     track_id,
                     play_request_id,
                 });
+                self.packet_buffer = Vec::new();
                 self.state = PlayerState::Stopped;
             }
             PlayerState::Stopped => (),
@@ -1972,10 +1978,9 @@ impl PlayerInternal {
                     }
 
                     match self.sink.write_reusable(packet, &mut self.converter) {
-                        Ok(Some(samples)) => {
-                            if let PlayerState::Playing { decoder, .. } = &mut self.state {
-                                decoder.recycle_samples(samples);
-                            }
+                        Ok(Some(mut samples)) => {
+                            samples.clear();
+                            self.packet_buffer = samples;
                         }
                         Ok(None) => (),
                         Err(e) => {
@@ -1983,6 +1988,9 @@ impl PlayerInternal {
                             self.handle_pause();
                         }
                     }
+                } else if let AudioPacket::Samples(samples) = packet {
+                    // Vorbis can begin with an empty priming packet.
+                    self.packet_buffer = samples;
                 }
             }
 
