@@ -895,9 +895,22 @@ impl PlayerState {
     }
 }
 
-// The result future owns this guard, including when a gapless preload is
-// promoted to the current track. Dropping it before handoff cancels an open
-// or closes the stream under a synchronous decoder read on the loader thread.
+// A promoted preload keeps the same receiver. Replacing it drops the entire
+// async load, including any alternative metadata lookups or audio-key wait.
+// Cancellation wins if the result and receiver closure are ready together.
+async fn run_pending_load<T>(mut tx: oneshot::Sender<T>, load: impl Future<Output = Option<T>>) {
+    let data = tokio::select! {
+        biased;
+        _ = tx.closed() => return,
+        data = load => data,
+    };
+    if let Some(data) = data {
+        let _ = tx.send(data);
+    }
+}
+
+// Synchronous decoder reads cannot yield to the select above. The result
+// future also owns a guard that wakes these reads until successful handoff.
 struct PendingStream(Option<oneshot::Receiver<StreamLoaderController>>);
 
 impl PendingStream {
@@ -1014,9 +1027,6 @@ impl PlayerTrackLoader {
             }
         };
 
-        if self.stream_tx.as_ref()?.is_closed() {
-            return None;
-        }
         let audio_item = match AudioItem::get_file(&self.session, track_uri).await {
             Ok(audio) => match self.find_available_alternative(audio).await {
                 Some(audio) => audio,
@@ -1092,12 +1102,7 @@ impl PlayerTrackLoader {
         // This is only a loop to be able to reload the file if an error occurred
         // while opening a cached file.
         loop {
-            let stream_tx = self.stream_tx.as_mut()?;
-            let open = tokio::select! {
-                biased;
-                _ = stream_tx.closed() => return None,
-                result = AudioFile::open(&self.session, file_id, bytes_per_second) => result,
-            };
+            let open = AudioFile::open(&self.session, file_id, bytes_per_second).await;
             let encrypted_file = match open {
                 Ok(encrypted_file) => encrypted_file,
                 Err(e) => {
@@ -2486,10 +2491,10 @@ impl PlayerInternal {
         let handle = tokio::runtime::Handle::current();
 
         let load_handle = thread::spawn(move || {
-            let data = handle.block_on(loader.load_track(spotify_uri, position_ms));
-            if let Some(data) = data {
-                let _ = result_tx.send(data);
-            }
+            handle.block_on(run_pending_load(
+                result_tx,
+                loader.load_track(spotify_uri, position_ms),
+            ));
 
             let mut load_handles = load_handles_clone.lock().expect(LOAD_HANDLES_POISON_MSG);
             load_handles.remove(&thread::current().id());
@@ -2743,6 +2748,37 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replacing_a_load_drops_all_in_flight_lookups() {
+        let (result, receiver) = oneshot::channel::<()>();
+        let (tx, rx) = oneshot::channel::<()>();
+        let (alt_tx, alt_rx) = oneshot::channel::<()>();
+        let (ready, started) = oneshot::channel();
+        let worker = tokio::spawn(run_pending_load(result, async move {
+            let mut alternatives: FuturesUnordered<_> = [rx, alt_rx].into_iter().collect();
+            ready.send(()).unwrap();
+            alternatives.next().await?.ok()
+        }));
+        started.await.unwrap();
+        drop(receiver);
+        tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tx.is_closed() && alt_tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn discarded_loads_skip_work_and_promoted_loads_deliver() {
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(rx);
+        run_pending_load(tx, async { panic!("unexpected load") }).await;
+        let (tx, preload) = oneshot::channel();
+        let playing = Box::pin(preload);
+        run_pending_load(tx, async { Some(42) }).await;
+        assert_eq!(playing.await.unwrap(), 42);
+    }
 
     #[test]
     fn pending_preload_survives_promotion_and_cancels_on_replacement() {
