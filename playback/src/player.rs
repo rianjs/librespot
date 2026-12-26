@@ -1,12 +1,10 @@
 use std::{
-    collections::HashMap,
     fmt, fs,
     fs::File,
     future::Future,
     io::{self, Read, Seek, SeekFrom},
     mem,
     pin::Pin,
-    sync::Mutex,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -30,14 +28,13 @@ use crate::{
     mixer::VolumeGetter,
 };
 use futures_util::{
-    StreamExt, TryFutureExt, future, future::FusedFuture,
-    stream::futures_unordered::FuturesUnordered,
+    FutureExt, StreamExt, future, future::FusedFuture, stream::futures_unordered::FuturesUnordered,
 };
 use librespot_metadata::{audio::UniqueFields, track::Tracks};
 
 use symphonia::core::io::MediaSource;
 use symphonia::core::probe::Hint;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::SAMPLES_PER_SECOND;
 
@@ -48,8 +45,6 @@ pub const PCM_AT_0DBFS: f64 = 1.0;
 // Spotify inserts a custom Ogg packet at the start with custom metadata values, that you would
 // otherwise expect in Vorbis comments. This packet isn't well-formed and players may balk at it.
 const SPOTIFY_OGG_HEADER_END: u64 = 0xa7;
-
-const LOAD_HANDLES_POISON_MSG: &str = "load handles mutex should not be poisoned";
 
 pub type PlayerResult = Result<(), Error>;
 
@@ -71,7 +66,7 @@ struct PlayerInternal {
     session: Session,
     config: PlayerConfig,
     commands: mpsc::UnboundedReceiver<PlayerCommand>,
-    load_handles: Arc<Mutex<HashMap<thread::ThreadId, thread::JoinHandle<()>>>>,
+    preparation: PreparationWorkers,
 
     state: PlayerState,
     preload: PlayerPreload,
@@ -90,7 +85,6 @@ struct PlayerInternal {
 
     auto_normalise_as_album: bool,
 
-    player_id: usize,
     play_request_id_generator: SeqGenerator<u64>,
     last_progress_update: Instant,
 
@@ -488,7 +482,7 @@ impl Player {
                 session,
                 config,
                 commands: cmd_rx,
-                load_handles: Arc::new(Mutex::new(HashMap::new())),
+                preparation: PreparationWorkers::default(),
 
                 state: PlayerState::Stopped,
                 preload: PlayerPreload::None,
@@ -507,7 +501,6 @@ impl Player {
 
                 auto_normalise_as_album: false,
 
-                player_id,
                 play_request_id_generator: SeqGenerator::new(0),
                 last_progress_update: Instant::now(),
 
@@ -519,7 +512,7 @@ impl Player {
             let runtime = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
             runtime.block_on(internal);
 
-            debug!("PlayerInternal thread finished.");
+            debug!("PlayerInternal thread [{player_id}] finished.");
         });
 
         Arc::new(Self {
@@ -891,6 +884,52 @@ impl PlayerState {
                 };
             }
             _ => panic!("PlayerState::playing_to_paused in invalid state: {new_state:?}"),
+        }
+    }
+}
+
+enum LoadKind {
+    Playback,
+    Preload,
+}
+
+// Use the private player runtime's reusable blocking threads for synchronous
+// decoder work. Reserve separate capacity so preloading cannot queue ahead of
+// a user selection. Idle threads are reclaimed by the runtime.
+struct PreparationWorkers {
+    playback: Arc<Semaphore>,
+    preload: Arc<Semaphore>,
+}
+
+impl Default for PreparationWorkers {
+    fn default() -> Self {
+        Self {
+            playback: Arc::new(Semaphore::new(1)),
+            preload: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+
+impl PreparationWorkers {
+    fn submit<T: Send + 'static>(
+        &self,
+        kind: LoadKind,
+        load: impl Future<Output = Option<T>> + Send + 'static,
+    ) -> impl Future<Output = Result<T, ()>> + Send + 'static {
+        let lane = match kind {
+            LoadKind::Playback => self.playback.clone(),
+            LoadKind::Preload => self.preload.clone(),
+        };
+        async move {
+            // Waiting lives in the cancellable player future, never in the
+            // blocking pool queue. An obsolete waiting selection just drops.
+            let permit = lane.acquire_owned().await.map_err(|_| ())?;
+            let (tx, rx) = oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                tokio::runtime::Handle::current().block_on(run_pending_load(tx, load));
+            });
+            rx.await.map_err(|_| ())
         }
     }
 }
@@ -2231,8 +2270,9 @@ impl PlayerInternal {
         self.preload = PlayerPreload::None;
 
         // If we don't have a loader yet, create one from scratch.
-        let loader =
-            loader.unwrap_or_else(|| Box::pin(self.load_track(track_id.clone(), position_ms)));
+        let loader = loader.unwrap_or_else(|| {
+            Box::pin(self.load_track(track_id.clone(), position_ms, LoadKind::Playback))
+        });
 
         // Set ourselves to a loading state.
         self.state = PlayerState::Loading {
@@ -2288,7 +2328,7 @@ impl PlayerInternal {
 
         // schedule the preload of the current track if desired.
         if preload_track {
-            let loader = self.load_track(track_id.clone(), 0);
+            let loader = self.load_track(track_id.clone(), 0, LoadKind::Preload);
             self.preload = PlayerPreload::Loading {
                 track_id,
                 loader: Box::pin(loader),
@@ -2486,13 +2526,8 @@ impl PlayerInternal {
         &mut self,
         spotify_uri: SpotifyUri,
         position_ms: u32,
+        kind: LoadKind,
     ) -> impl FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send + 'static {
-        // This method creates a future that returns the loaded stream and associated info.
-        // Ideally all work should be done using asynchronous code. However, seek() on the
-        // audio stream is implemented in a blocking fashion. Thus, we can't turn it into future
-        // easily. Instead we spawn a thread to do the work and return a one-shot channel as the
-        // future to work with.
-
         let (stream_tx, stream_rx) = oneshot::channel();
         let mut pending = PendingStream(Some(stream_rx));
         let mut loader = PlayerTrackLoader {
@@ -2502,30 +2537,15 @@ impl PlayerInternal {
             local_file_lookup: self.local_file_lookup.clone(),
         };
 
-        let (result_tx, result_rx) = oneshot::channel();
-
-        let load_handles_clone = self.load_handles.clone();
-        let handle = tokio::runtime::Handle::current();
-
-        let load_handle = thread::spawn(move || {
-            handle.block_on(run_pending_load(
-                result_tx,
-                loader.load_track(spotify_uri, position_ms),
-            ));
-
-            let mut load_handles = load_handles_clone.lock().expect(LOAD_HANDLES_POISON_MSG);
-            load_handles.remove(&thread::current().id());
+        let result = self.preparation.submit(kind, async move {
+            loader.load_track(spotify_uri, position_ms).await
         });
-
-        let mut load_handles = self.load_handles.lock().expect(LOAD_HANDLES_POISON_MSG);
-        load_handles.insert(load_handle.thread().id(), load_handle);
-
-        result_rx
-            .map_ok(move |data| {
-                pending.handoff();
-                data
-            })
-            .map_err(|_| ())
+        async move {
+            let data = result.await?;
+            pending.handoff();
+            Ok(data)
+        }
+        .fuse()
     }
 
     fn preload_data_before_playback(&mut self) -> PlayerResult {
@@ -2545,31 +2565,6 @@ impl PlayerInternal {
             )
         } else {
             Ok(())
-        }
-    }
-}
-
-impl Drop for PlayerInternal {
-    fn drop(&mut self) {
-        debug!("drop PlayerInternal[{}]", self.player_id);
-
-        // Release pending load futures before joining their blocking workers.
-        self.preload = PlayerPreload::None;
-        if self.state.is_loading() {
-            self.state = PlayerState::Stopped;
-        }
-        let handles: Vec<thread::JoinHandle<()>> = {
-            // waiting for the thread while holding the mutex would result in a deadlock
-            let mut load_handles = self.load_handles.lock().expect(LOAD_HANDLES_POISON_MSG);
-
-            load_handles
-                .drain()
-                .map(|(_thread_id, handle)| handle)
-                .collect()
-        };
-
-        for handle in handles {
-            let _ = handle.join();
         }
     }
 }
@@ -2765,6 +2760,56 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_blocked_preload_cannot_delay_playback_or_run_superseded_work() {
+        let workers = PreparationWorkers::default();
+        let (ready, started) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let preload = tokio::spawn(workers.submit(LoadKind::Preload, async move {
+            ready.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            Some(7)
+        }));
+        started.await.unwrap();
+        let (sent, mut received) = oneshot::channel();
+        let stale = workers.submit(LoadKind::Preload, async move {
+            let _ = sent.send(());
+            Some(0)
+        });
+        assert!(stale.now_or_never().is_none());
+        let play = workers.submit(LoadKind::Playback, async { Some(42) });
+        let result = tokio::time::timeout(Duration::from_secs(2), play).await;
+        release.send(()).unwrap();
+        assert_eq!(result.unwrap(), Ok(42));
+        assert_eq!(preload.await.unwrap(), Ok(7));
+        assert!(matches!(
+            received.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn replacing_an_active_load_releases_its_worker() {
+        let workers = PreparationWorkers::default();
+        let (ready, started) = oneshot::channel();
+        let (tx, rx) = oneshot::channel::<u32>();
+        let mut loading = Box::pin(workers.submit(LoadKind::Playback, async move {
+            ready.send(()).unwrap();
+            rx.await.ok()
+        }));
+        assert!(loading.as_mut().now_or_never().is_none());
+        started.await.unwrap();
+        drop(loading);
+        let play = workers.submit(LoadKind::Playback, async { Some(9) });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), play)
+                .await
+                .unwrap(),
+            Ok(9)
+        );
+        assert!(tx.is_closed());
+    }
 
     #[tokio::test]
     async fn key_and_stream_make_progress_together() {
