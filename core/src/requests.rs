@@ -67,11 +67,11 @@ where
 {
     // Keep the transport future out of each subscriber's async state. Only
     // the winning request constructs it, after releasing the registry lock.
-    pub async fn run<F>(
+    pub fn run<F>(
         &self,
         key: K,
         start: impl FnOnce() -> F + Send + 'static,
-    ) -> Result<V, Error>
+    ) -> impl Future<Output = Result<V, Error>> + Send + 'static
     where
         F: Future<Output = Result<V, Error>> + Send + 'static,
     {
@@ -103,10 +103,14 @@ where
                 request
             }
         };
-        // No registry locks are held while polling or waking subscribers.
-        request.await.map_err(|err| {
-            Arc::try_unwrap(err).unwrap_or_else(|err| Error::new(err.kind, err.error.to_string()))
-        })
+        // Only the shared handle needs to survive the await. Followers shed
+        // their unused key and factory here, before returning to the caller.
+        async move {
+            request.await.map_err(|err| {
+                Arc::try_unwrap(err)
+                    .unwrap_or_else(|err| Error::new(err.kind, err.error.to_string()))
+            })
+        }
     }
 }
 
