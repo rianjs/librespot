@@ -102,7 +102,7 @@ impl AudioKeyManager {
         session
             .requests()
             .audio_keys
-            .run((track, file), async move {
+            .run((track, file), move || async move {
                 manager.request_once(track, file).await
             })
             .await
@@ -192,6 +192,41 @@ mod tests {
         assert_eq!(another.await.unwrap(), AudioKey([1; 16]));
         drop((fresh, other_file, other_track));
         assert!(keys.lock(|inner| inner.pending.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_loader_threads_share_one_packet() {
+        let session = Session::new(Default::default(), None);
+        let mut packets = session.capture_packets();
+        let keys = session.audio_key();
+        let runtime = tokio::runtime::Handle::current();
+        let start = std::sync::Barrier::new(8);
+        let requests = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let _entered = runtime.enter();
+                        let mut request =
+                            Box::pin(keys.request(SpotifyId { id: 7 }, FileId([1; 20])));
+                        start.wait();
+                        assert!(request.as_mut().now_or_never().is_none());
+                        request
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let (_, packet) = packets.try_recv().unwrap();
+        assert!(packets.is_empty());
+        let mut reply = packet[packet.len() - 6..packet.len() - 2].to_vec();
+        reply.extend([3; 16]);
+        keys.dispatch(PacketType::AesKey, reply.into()).unwrap();
+        for request in requests {
+            assert_eq!(request.await.unwrap(), AudioKey([3; 16]));
+        }
     }
 
     #[tokio::test]

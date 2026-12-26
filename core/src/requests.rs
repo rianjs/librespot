@@ -65,11 +65,16 @@ where
     K: Eq + Hash + Clone + Send + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    pub async fn run(
+    // Keep the transport future out of each subscriber's async state. Only
+    // the winning request constructs it, after releasing the registry lock.
+    pub async fn run<F>(
         &self,
         key: K,
-        work: impl Future<Output = Result<V, Error>> + Send + 'static,
-    ) -> Result<V, Error> {
+        start: impl FnOnce() -> F + Send + 'static,
+    ) -> Result<V, Error>
+    where
+        F: Future<Output = Result<V, Error>> + Send + 'static,
+    {
         let request = {
             let mut registry = self.0.lock().expect("request registry poisoned");
             if let Some(existing) = registry
@@ -88,7 +93,7 @@ where
                 };
                 let request = async move {
                     let _registration = registration;
-                    work.await.map_err(Arc::new)
+                    start().await.map_err(Arc::new)
                 }
                 .boxed()
                 .shared();
@@ -114,32 +119,36 @@ mod tests {
     async fn only_the_last_cancellation_stops_the_work() {
         let requests = InFlight::<u8, u8>::default();
         let (tx, rx) = oneshot::channel();
-        let mut first = Box::pin(requests.run(1, async move { Ok(rx.await?) }));
+        let mut first = Box::pin(requests.run(1, move || async move { Ok(rx.await?) }));
         assert!(first.as_mut().now_or_never().is_none());
-        let mut second = Box::pin(requests.run(1, async { panic!("duplicate work") }));
+        let mut second = Box::pin(requests.run(1, || -> std::future::Pending<_> {
+            panic!("duplicate work")
+        }));
         assert!(second.as_mut().now_or_never().is_none());
         drop(first);
         assert!(!tx.is_closed());
         drop(second);
         assert!(tx.is_closed());
         assert!(requests.0.lock().unwrap().active.is_empty());
-        assert_eq!(requests.run(1, async { Ok(9) }).await.unwrap(), 9);
+        assert_eq!(requests.run(1, move || async { Ok(9) }).await.unwrap(), 9);
     }
 
     #[tokio::test]
     async fn a_slow_subscriber_does_not_cache_a_shared_failure() {
         let requests = InFlight::<u8, u8>::default();
         let (tx, rx) = oneshot::channel();
-        let mut first = Box::pin(requests.run(1, async move {
+        let mut first = Box::pin(requests.run(1, move || async move {
             rx.await?;
             Err(Error::unavailable("offline"))
         }));
         assert!(first.as_mut().now_or_never().is_none());
-        let mut second = Box::pin(requests.run(1, async { panic!("duplicate work") }));
+        let mut second = Box::pin(requests.run(1, || -> std::future::Pending<_> {
+            panic!("duplicate work")
+        }));
         assert!(second.as_mut().now_or_never().is_none());
         tx.send(()).unwrap();
         let error = first.await.unwrap_err();
-        assert_eq!(requests.run(1, async { Ok(2) }).await.unwrap(), 2);
+        assert_eq!(requests.run(1, move || async { Ok(2) }).await.unwrap(), 2);
         let other = second.await.unwrap_err();
         assert_eq!(error.kind, other.kind);
         assert_eq!(error.to_string(), other.to_string());
@@ -148,7 +157,7 @@ mod tests {
     #[tokio::test]
     async fn old_cleanup_cannot_evict_a_replacement() {
         let requests = InFlight::<u8, u8>::default();
-        let mut work = Box::pin(requests.run(1, std::future::pending()));
+        let mut work = Box::pin(requests.run(1, std::future::pending));
         assert!(work.as_mut().now_or_never().is_none());
         drop(Registration {
             registry: requests.0.clone(),

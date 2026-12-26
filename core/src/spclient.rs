@@ -641,7 +641,7 @@ impl SpClient {
         session
             .requests()
             .metadata
-            .run((kind.value(), id.clone()), async move {
+            .run((kind.value(), id.clone()), move || async move {
                 client.fetch_metadata(kind, &uri).await
             })
             .await
@@ -1076,12 +1076,10 @@ mod tests {
         let mut followers = Vec::new();
         for (session, kind) in [(&one, track), (&two, track), (&one, files)] {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let mut leader = Box::pin(
-                session
-                    .requests()
-                    .metadata
-                    .run((kind.value(), uri.clone()), async move { Ok(rx.await?) }),
-            );
+            let mut leader = Box::pin(session.requests().metadata.run(
+                (kind.value(), uri.clone()),
+                move || async move { Ok(rx.await?) },
+            ));
             assert!(leader.as_mut().now_or_never().is_none());
             let mut follower = Box::pin(session.spclient().get_metadata(kind, &uri));
             assert!(follower.as_mut().now_or_never().is_none());
