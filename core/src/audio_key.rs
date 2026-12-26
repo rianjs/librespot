@@ -95,6 +95,20 @@ impl AudioKeyManager {
     }
 
     pub async fn request(&self, track: SpotifyId, file: FileId) -> Result<AudioKey, Error> {
+        // Subscribers share the original packet's timeout. A later playback
+        // after completion always sends its own request.
+        let session = self.session();
+        let manager = self.clone();
+        session
+            .requests()
+            .audio_keys
+            .run((track, file), async move {
+                manager.request_once(track, file).await
+            })
+            .await
+    }
+
+    async fn request_once(&self, track: SpotifyId, file: FileId) -> Result<AudioKey, Error> {
         let (tx, rx) = oneshot::channel();
 
         let seq = self.lock(move |inner| {
@@ -149,12 +163,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_subscriber_can_finish_the_request_without_caching_the_result() {
+        let session = Session::new(Default::default(), None);
+        let mut packets = session.capture_packets();
+        let keys = session.audio_key();
+        let track = SpotifyId { id: 1 };
+        let file = FileId([0; 20]);
+        let start = |track, file| {
+            let mut req = Box::pin(keys.request(track, file));
+            assert!(req.as_mut().now_or_never().is_none());
+            req
+        };
+        let leader = start(track, file);
+        let follower = start(track, file);
+        let another = start(track, file);
+        drop(leader);
+        let (_, packet) = packets.try_recv().unwrap();
+        assert!(packets.is_empty());
+        let mut reply = packet[packet.len() - 6..packet.len() - 2].to_vec();
+        reply.extend([1; 16]);
+        keys.dispatch(PacketType::AesKey, reply.into()).unwrap();
+        assert_eq!(follower.await.unwrap(), AudioKey([1; 16]));
+        // The previous result may still be held by an unpolled subscriber.
+        let fresh = start(track, file);
+        let other_file = start(track, FileId([1; 20]));
+        let other_track = start(SpotifyId { id: 2 }, file);
+        assert_eq!(packets.len(), 3);
+        assert_eq!(another.await.unwrap(), AudioKey([1; 16]));
+        drop((fresh, other_file, other_track));
+        assert!(keys.lock(|inner| inner.pending.is_empty()));
+    }
+
+    #[tokio::test]
     async fn late_replies_cannot_complete_a_replacement_request() {
         let session = Session::new(Default::default(), None);
         let mut packets = session.capture_packets();
         let keys = session.audio_key();
         let track = SpotifyId::from_raw(&[0; 16]).unwrap();
-        let mut start = || {
+        let start = |packets: &mut tokio::sync::mpsc::UnboundedReceiver<(u8, Vec<u8>)>| {
             let mut req = Box::pin(keys.request(track, FileId([0; 20])));
             assert!(req.as_mut().now_or_never().is_none());
             let (_, packet) = packets.try_recv().unwrap();
@@ -162,9 +208,15 @@ mod tests {
             reply.extend([0; 16]);
             (req, Bytes::from(reply))
         };
-        let (abandoned, late) = start();
-        let (mut live, reply) = start();
+        let (abandoned, late) = start(&mut packets);
+        let mut follower = Box::pin(keys.request(track, FileId([0; 20])));
+        assert!(follower.as_mut().now_or_never().is_none());
+        assert!(packets.is_empty());
         drop(abandoned);
+        assert_eq!(keys.lock(|inner| inner.pending.len()), 1);
+        drop(follower);
+        assert!(keys.lock(|inner| inner.pending.is_empty()));
+        let (mut live, reply) = start(&mut packets);
         assert_eq!(keys.lock(|inner| inner.pending.len()), 1);
         keys.dispatch(PacketType::AesKey, late.clone()).unwrap();
         keys.dispatch(PacketType::AesKeyError, late).unwrap();

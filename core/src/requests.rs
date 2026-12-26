@@ -11,11 +11,12 @@ use futures_util::{
     future::{BoxFuture, WeakShared},
 };
 
-use crate::{Error, SpotifyUri};
+use crate::{Error, FileId, SpotifyId, SpotifyUri, audio_key::AudioKey};
 
 #[derive(Default)]
 pub(crate) struct Requests {
     pub metadata: InFlight<(i32, SpotifyUri), Bytes>,
+    pub audio_keys: InFlight<(SpotifyId, FileId), AudioKey>,
 }
 
 type Work<V> = BoxFuture<'static, Result<V, Arc<Error>>>;
