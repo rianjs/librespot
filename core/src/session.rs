@@ -374,6 +374,13 @@ impl Session {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn capture_packets(&self) -> mpsc::UnboundedReceiver<(u8, Vec<u8>)> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.0.tx_connection.set(tx).unwrap();
+        rx
+    }
+
     pub fn send_packet(&self, cmd: PacketType, data: Vec<u8>) -> Result<(), Error> {
         match self.0.tx_connection.get() {
             Some(tx) => Ok(tx.send((cmd as u8, data))?),
