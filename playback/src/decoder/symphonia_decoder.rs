@@ -49,10 +49,22 @@ impl VorbisPool {
     }
 }
 
+// Ogg queues packets before it knows the stream bounds. A leading delay
+// requires re-reading them to apply gapless trimming. Only trust a single
+// Vorbis stream with known bounds and a zero origin.
+fn can_start_from_probe(params: &CodecParameters, tracks: usize) -> bool {
+    tracks == 1
+        && params.codec == CODEC_TYPE_VORBIS
+        && params.start_ts == 0
+        && params.delay.unwrap_or(0) == 0
+        && params.n_frames.is_some()
+}
+
 pub struct SymphoniaDecoder {
     probe_result: ProbeResult,
     decoder: Option<Box<dyn Decoder>>,
     pool: Option<VorbisPool>,
+    buffered_start: bool,
     stream_timing: Option<(Option<TimeBase>, Option<u64>)>,
     sample_buffer: Option<SampleBuffer<f64>>,
     recycled: Vec<f64>,
@@ -158,6 +170,7 @@ impl SymphoniaDecoder {
         }
 
         Ok(Self {
+            buffered_start: pool.is_some() && can_start_from_probe(params, format.tracks().len()),
             stream_timing,
             probe_result,
             decoder: Some(decoder),
@@ -292,6 +305,13 @@ impl AudioDecoder for SymphoniaDecoder {
     }
 
     fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError> {
+        // The Ogg reader queues the first audio page during probing. Seeking
+        // to zero would discard it and bisect the stream to find it again.
+        // Keep the normal seek for streams needing leading trim.
+        if std::mem::take(&mut self.buffered_start) && position_ms == 0 {
+            return Ok(0);
+        }
+
         // "Saturate" the position_ms to the duration of the track if it exceeds it.
         let mut target = Duration::from_millis(position_ms.into());
         if let (Some(time_base), Some(n_frames)) = self.timing() {
@@ -331,6 +351,7 @@ impl AudioDecoder for SymphoniaDecoder {
         &mut self,
         buffer: &mut Vec<f64>,
     ) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>> {
+        self.buffered_start = false;
         let mut skipped = false;
 
         loop {
@@ -408,6 +429,24 @@ impl AudioDecoder for SymphoniaDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_start_requires_an_untrimmed_single_stream_at_zero() {
+        let mut params = CodecParameters::new();
+        params.codec = CODEC_TYPE_VORBIS;
+        assert!(!can_start_from_probe(&params, 1));
+        params.n_frames = Some(44100);
+        assert!(can_start_from_probe(&params, 1));
+        assert!(!can_start_from_probe(&params, 2));
+        params.delay = Some(64);
+        assert!(!can_start_from_probe(&params, 1));
+        params.delay = None;
+        params.start_ts = 32;
+        assert!(!can_start_from_probe(&params, 1));
+        params.start_ts = 0;
+        params.codec = symphonia::core::codecs::CODEC_TYPE_MP3;
+        assert!(!can_start_from_probe(&params, 1));
+    }
 
     #[test]
     fn vorbis_reuse_requires_matching_setup_but_not_duration() {
