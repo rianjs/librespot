@@ -95,10 +95,17 @@ impl SymphoniaDecoder {
     pub(crate) fn open<R: MediaSource + 'static>(
         input: R,
         hint: Hint,
-        pool: Option<&VorbisPool>,
+        ogg_vorbis: Option<&VorbisPool>,
     ) -> DecoderResult<Self> {
-        let mss_opts = MediaSourceStreamOptions {
-            buffer_len: librespot_audio::AudioFetchParams::get().minimum_download_size,
+        // Symphonia immediately grows the ring for Ogg to fit a 65,307-byte
+        // page plus 32 KiB of read-ahead, rounded up to a power of two.
+        // Size it once, independently of the CDN request size.
+        let mss_opts = if ogg_vorbis.is_some() {
+            MediaSourceStreamOptions {
+                buffer_len: 128 * 1024,
+            }
+        } else {
+            MediaSourceStreamOptions::default()
         };
         let mss = MediaSourceStream::new(Box::new(input), mss_opts);
 
@@ -118,7 +125,7 @@ impl SymphoniaDecoder {
         })?;
 
         let params = &track.codec_params;
-        let pool = pool.filter(|_| params.codec == CODEC_TYPE_VORBIS);
+        let pool = ogg_vorbis.filter(|_| params.codec == CODEC_TYPE_VORBIS);
         let cached = pool.and_then(|slot| slot.take(params));
         // A reused codec still reports the first stream's duration.
         let stream_timing = cached.as_ref().map(|_| (params.time_base, params.n_frames));

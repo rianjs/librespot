@@ -1223,14 +1223,15 @@ impl PlayerTrackLoader {
             };
 
             let mut symphonia_decoder = |audio_file, format| {
-                SymphoniaDecoder::open(audio_file, format, Some(&self.vorbis)).map(|mut decoder| {
-                    // For formats other that Vorbis, we'll try getting normalisation data from
-                    // ReplayGain metadata fields, if present.
-                    if normalisation_data.is_none() {
-                        normalisation_data = decoder.normalisation_data();
-                    }
-                    Box::new(decoder) as Decoder
-                })
+                SymphoniaDecoder::open(audio_file, format, is_ogg_vorbis.then_some(&self.vorbis))
+                    .map(|mut decoder| {
+                        // For formats other that Vorbis, we'll try getting normalisation data from
+                        // ReplayGain metadata fields, if present.
+                        if normalisation_data.is_none() {
+                            normalisation_data = decoder.normalisation_data();
+                        }
+                        Box::new(decoder) as Decoder
+                    })
             };
 
             let mut hint = Hint::new();
