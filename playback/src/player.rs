@@ -895,7 +895,32 @@ impl PlayerState {
     }
 }
 
+// The result future owns this guard, including when a gapless preload is
+// promoted to the current track. Dropping it before handoff cancels an open
+// or closes the stream under a synchronous decoder read on the loader thread.
+struct PendingStream(Option<oneshot::Receiver<StreamLoaderController>>);
+
+impl PendingStream {
+    fn handoff(&mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for PendingStream {
+    fn drop(&mut self) {
+        if let Some(rx) = &mut self.0 {
+            // Close before draining so a racing sender either fails or leaves
+            // its controller here for us to stop.
+            rx.close();
+            if let Ok(controller) = rx.try_recv() {
+                controller.close();
+            }
+        }
+    }
+}
+
 struct PlayerTrackLoader {
+    stream_tx: Option<oneshot::Sender<StreamLoaderController>>,
     session: Session,
     config: PlayerConfig,
     local_file_lookup: Arc<LocalFileLookup>,
@@ -960,7 +985,7 @@ impl PlayerTrackLoader {
     }
 
     async fn load_track(
-        &self,
+        &mut self,
         track_uri: SpotifyUri,
         position_ms: u32,
     ) -> Option<PlayerLoadedTrackData> {
@@ -977,7 +1002,7 @@ impl PlayerTrackLoader {
     }
 
     async fn load_remote_track(
-        &self,
+        &mut self,
         track_uri: SpotifyUri,
         position_ms: u32,
     ) -> Option<PlayerLoadedTrackData> {
@@ -989,6 +1014,9 @@ impl PlayerTrackLoader {
             }
         };
 
+        if self.stream_tx.as_ref()?.is_closed() {
+            return None;
+        }
         let audio_item = match AudioItem::get_file(&self.session, track_uri).await {
             Ok(audio) => match self.find_available_alternative(audio).await {
                 Some(audio) => audio,
@@ -1064,9 +1092,13 @@ impl PlayerTrackLoader {
         // This is only a loop to be able to reload the file if an error occurred
         // while opening a cached file.
         loop {
-            let encrypted_file = AudioFile::open(&self.session, file_id, bytes_per_second);
-
-            let encrypted_file = match encrypted_file.await {
+            let stream_tx = self.stream_tx.as_mut()?;
+            let open = tokio::select! {
+                biased;
+                _ = stream_tx.closed() => return None,
+                result = AudioFile::open(&self.session, file_id, bytes_per_second) => result,
+            };
+            let encrypted_file = match open {
                 Ok(encrypted_file) => encrypted_file,
                 Err(e) => {
                     error!("Unable to load encrypted file: {e:?}");
@@ -1077,6 +1109,14 @@ impl PlayerTrackLoader {
             let is_cached = encrypted_file.is_cached();
 
             let stream_loader_controller = encrypted_file.get_stream_loader_controller().ok()?;
+            // A cached decode may retry from the network. Keep the sender
+            // available until the first actual stream is opened.
+            if !is_cached {
+                self.stream_tx
+                    .take()?
+                    .send(stream_loader_controller.clone())
+                    .ok()?;
+            }
 
             // Not all audio files are encrypted. If we can't get a key, try loading the track
             // without decryption. If the file was encrypted after all, the decoder will fail
@@ -2431,7 +2471,10 @@ impl PlayerInternal {
         // easily. Instead we spawn a thread to do the work and return a one-shot channel as the
         // future to work with.
 
-        let loader = PlayerTrackLoader {
+        let (stream_tx, stream_rx) = oneshot::channel();
+        let mut pending = PendingStream(Some(stream_rx));
+        let mut loader = PlayerTrackLoader {
+            stream_tx: Some(stream_tx),
             session: self.session.clone(),
             config: self.config.clone(),
             local_file_lookup: self.local_file_lookup.clone(),
@@ -2455,7 +2498,12 @@ impl PlayerInternal {
         let mut load_handles = self.load_handles.lock().expect(LOAD_HANDLES_POISON_MSG);
         load_handles.insert(load_handle.thread().id(), load_handle);
 
-        result_rx.map_err(|_| ())
+        result_rx
+            .map_ok(move |data| {
+                pending.handoff();
+                data
+            })
+            .map_err(|_| ())
     }
 
     fn preload_data_before_playback(&mut self) -> PlayerResult {
@@ -2483,6 +2531,11 @@ impl Drop for PlayerInternal {
     fn drop(&mut self) {
         debug!("drop PlayerInternal[{}]", self.player_id);
 
+        // Release pending load futures before joining their blocking workers.
+        self.preload = PlayerPreload::None;
+        if self.state.is_loading() {
+            self.state = PlayerState::Stopped;
+        }
         let handles: Vec<thread::JoinHandle<()>> = {
             // waiting for the thread while holding the mutex would result in a deadlock
             let mut load_handles = self.load_handles.lock().expect(LOAD_HANDLES_POISON_MSG);
@@ -2690,6 +2743,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_preload_survives_promotion_and_cancels_on_replacement() {
+        let (tx, rx) = oneshot::channel();
+        let preload = PendingStream(Some(rx));
+        let playing = Box::new(preload);
+        assert!(!tx.is_closed());
+        drop(playing);
+        assert!(tx.is_closed());
+
+        let (tx, rx) = oneshot::channel();
+        let mut pending = PendingStream(Some(rx));
+        assert!(tx.send(StreamLoaderController::from_local_file(16)).is_ok());
+        pending.handoff();
+        assert!(pending.0.is_none());
+    }
 
     #[test]
     fn full_sink_can_wake_for_commands_and_reuse_its_drain_timer() {
