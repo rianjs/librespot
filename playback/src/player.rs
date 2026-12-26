@@ -904,7 +904,9 @@ struct PreparationWorkers {
 impl Default for PreparationWorkers {
     fn default() -> Self {
         Self {
-            playback: Arc::new(Semaphore::new(1)),
+            // A superseded synchronous seek or file read may still be
+            // unwinding when the next selection arrives.
+            playback: Arc::new(Semaphore::new(2)),
             preload: Arc::new(Semaphore::new(1)),
         }
     }
@@ -2793,7 +2795,7 @@ mod tests {
     async fn replacing_an_active_load_releases_its_worker() {
         let workers = PreparationWorkers::default();
         let (ready, started) = oneshot::channel();
-        let (tx, rx) = oneshot::channel::<u32>();
+        let (mut tx, rx) = oneshot::channel::<u32>();
         let mut loading = Box::pin(workers.submit(LoadKind::Playback, async move {
             ready.send(()).unwrap();
             rx.await.ok()
@@ -2808,7 +2810,28 @@ mod tests {
                 .unwrap(),
             Ok(9)
         );
-        assert!(tx.is_closed());
+        tokio::time::timeout(Duration::from_secs(2), tx.closed())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unwinding_selection_cannot_hold_up_its_replacement() {
+        let workers = PreparationWorkers::default();
+        let (ready, started) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut loading = Box::pin(workers.submit(LoadKind::Playback, async move {
+            ready.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            Some(1)
+        }));
+        assert!(loading.as_mut().now_or_never().is_none());
+        started.await.unwrap();
+        drop(loading);
+        let replacement = workers.submit(LoadKind::Playback, async { Some(2) });
+        let result = tokio::time::timeout(Duration::from_secs(2), replacement).await;
+        release.send(()).unwrap();
+        assert_eq!(result.unwrap(), Ok(2));
     }
 
     #[tokio::test]
