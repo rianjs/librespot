@@ -1327,8 +1327,9 @@ impl PlayerTrackLoader {
 fn poll_drain_timer(
     timer: &mut Option<Pin<Box<tokio::time::Sleep>>>,
     cx: &mut Context<'_>,
+    interval: Duration,
 ) -> Poll<()> {
-    let interval = Duration::from_millis(10);
+    let interval = interval.max(Duration::from_millis(1));
     let timer = timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(interval)));
     std::task::ready!(timer.as_mut().poll(cx));
     timer.as_mut().reset(tokio::time::Instant::now() + interval);
@@ -1446,7 +1447,8 @@ impl Future for PlayerInternal {
                     // poll_recv returned a command. Poll again to register a waker.
                     continue;
                 }
-                if poll_drain_timer(&mut self.drain_timer, cx).is_pending() {
+                let interval = self.sink.drain_interval();
+                if poll_drain_timer(&mut self.drain_timer, cx, interval).is_pending() {
                     return Poll::Pending;
                 }
                 continue;
@@ -2710,8 +2712,11 @@ mod tests {
             let waker = std::task::Waker::from(wakes.clone());
             let mut cx = Context::from_waker(&waker);
             assert!(rx.poll_recv(&mut cx).is_pending());
-            assert!(poll_drain_timer(&mut timer, &mut cx).is_pending());
+            let interval = Duration::from_millis(50);
+            let start = tokio::time::Instant::now();
+            assert!(poll_drain_timer(&mut timer, &mut cx, interval).is_pending());
             let deadline = timer.as_ref().unwrap().deadline();
+            assert!(deadline >= start + interval);
             tx.send(PlayerCommand::Pause).unwrap();
             assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
             assert!(matches!(
@@ -2719,7 +2724,7 @@ mod tests {
                 Poll::Ready(Some(PlayerCommand::Pause))
             ));
             assert_eq!(timer.as_ref().unwrap().deadline(), deadline);
-            std::future::poll_fn(|cx| poll_drain_timer(&mut timer, cx)).await;
+            std::future::poll_fn(|cx| poll_drain_timer(&mut timer, cx, interval)).await;
             assert!(timer.unwrap().deadline() > deadline);
         });
     }

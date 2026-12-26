@@ -29,6 +29,13 @@ pub trait Sink {
         false
     }
 
+    /// How long to wait between capacity checks while full. Commands still
+    /// wake the player immediately. Only increase this for buffered devices
+    /// with enough queued audio to cover the delay and scheduling jitter.
+    fn drain_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(10)
+    }
+
     /// Drop queued samples on explicit replacement, without closing the device.
     /// Backends without a discard operation keep their usual load behavior.
     fn discard_pending(&mut self) {}
