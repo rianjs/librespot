@@ -200,12 +200,6 @@ impl RangeSet {
         }
     }
 
-    pub fn minus(&self, other: &RangeSet) -> RangeSet {
-        let mut result = self.clone();
-        result.subtract_range_set(other);
-        result
-    }
-
     pub fn intersection(&self, other: &RangeSet) -> RangeSet {
         let mut result = RangeSet::new();
 

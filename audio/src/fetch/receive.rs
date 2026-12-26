@@ -200,7 +200,6 @@ impl AudioFileFetch {
             .lock()
             .expect(DOWNLOAD_STATUS_POISON_MSG);
 
-        ranges_to_request.subtract_range_set(&download_status.downloaded);
         ranges_to_request.subtract_range_set(&download_status.requested);
 
         // TODO : refresh cdn_url when the token expired
@@ -241,7 +240,6 @@ impl AudioFileFetch {
                 .download_status
                 .lock()
                 .expect(DOWNLOAD_STATUS_POISON_MSG);
-            missing_data.subtract_range_set(&download_status.downloaded);
             missing_data.subtract_range_set(&download_status.requested);
         }
 
@@ -427,10 +425,7 @@ pub(super) async fn audio_file_fetch(
     let (file_data_tx, mut file_data_rx) = mpsc::unbounded_channel();
 
     {
-        let requested_range = Range::new(
-            initial_request.offset,
-            initial_request.offset + initial_request.length,
-        );
+        let requested_range = Range::new(initial_request.offset, initial_request.length);
 
         let mut download_status = shared
             .download_status
@@ -494,8 +489,8 @@ pub(super) async fn audio_file_fetch(
 
                 download_status
                     .requested
-                    .minus(&download_status.downloaded)
                     .len()
+                    .saturating_sub(download_status.downloaded.len())
             };
 
             let ping_time_seconds = fetch.shared.ping_time().as_secs_f32();

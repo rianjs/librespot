@@ -246,8 +246,7 @@ impl StreamLoaderController {
 
                 if range.length
                     > (download_status
-                        .downloaded
-                        .union(&download_status.requested)
+                        .requested
                         .contained_length_from_value(range.start))
                 {
                     // For some reason, the requested range is neither downloaded nor requested.
@@ -321,6 +320,7 @@ pub struct AudioFileStreaming {
 }
 
 struct AudioFileDownloadStatus {
+    // Includes downloaded bytes. Only the unreceived suffix is removed on error.
     requested: RangeSet,
     downloaded: RangeSet,
 }
@@ -577,21 +577,23 @@ impl Read for AudioFileStreaming {
             length
         };
 
-        let mut ranges_to_request = RangeSet::new();
-        ranges_to_request.add_range(&Range::new(offset, length_to_request));
-
         let mut download_status = self
             .shared
             .download_status
             .lock()
             .expect(DOWNLOAD_STATUS_POISON_MSG);
 
-        ranges_to_request.subtract_range_set(&download_status.downloaded);
-        ranges_to_request.subtract_range_set(&download_status.requested);
-
-        for &range in ranges_to_request.iter() {
+        // The loader splits around any disjoint requests under its own lock.
+        // Sequential decoder reads usually need no work at all.
+        let covered = download_status
+            .requested
+            .contained_length_from_value(offset);
+        if covered < length_to_request {
             self.stream_loader_command_tx
-                .send(StreamLoaderCommand::Fetch(range))
+                .send(StreamLoaderCommand::Fetch(Range::new(
+                    offset + covered,
+                    length_to_request - covered,
+                )))
                 .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))?;
         }
 
