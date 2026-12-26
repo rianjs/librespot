@@ -246,6 +246,9 @@ impl StreamLoaderController {
                     .downloaded
                     .contained_length_from_value(range.start)
             {
+                if download_status.closed {
+                    return Err(AudioFileError::Channel.into());
+                }
                 let (new_download_status, wait_result) = shared
                     .cond
                     .wait_timeout(download_status, download_timeout)
@@ -306,6 +309,9 @@ impl StreamLoaderController {
 
     pub fn close(&self) {
         // terminate stream loading and don't load any more data for this file.
+        if let Some(shared) = &self.stream_shared {
+            shared.close_download();
+        }
         self.send_stream_loader_command(StreamLoaderCommand::Close);
     }
 
@@ -329,6 +335,7 @@ struct AudioFileDownloadStatus {
     // Includes downloaded bytes. Only the unreceived suffix is removed on error.
     requested: RangeSet,
     failures: u64,
+    closed: bool,
     downloaded: RangeSet,
 }
 
@@ -345,6 +352,15 @@ struct AudioFileShared {
 }
 
 impl AudioFileShared {
+    fn close_download(&self) {
+        let mut status = self
+            .download_status
+            .lock()
+            .expect(DOWNLOAD_STATUS_POISON_MSG);
+        status.closed = true;
+        self.cond.notify_all();
+    }
+
     fn is_download_streaming(&self) -> bool {
         self.download_streaming.load(Ordering::Acquire)
     }
@@ -537,6 +553,7 @@ impl AudioFileStreaming {
             cond: Condvar::new(),
             download_status: Mutex::new(AudioFileDownloadStatus {
                 failures: 0,
+                closed: false,
                 requested: RangeSet::new(),
                 downloaded: RangeSet::new(),
             }),
@@ -621,6 +638,13 @@ impl Read for AudioFileStreaming {
         let mut failures = download_status.failures;
         let mut retried = false;
         while !download_status.downloaded.contains(offset) {
+            if download_status.closed {
+                // Interrupted would make read_exact retry forever.
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    AudioFileError::Channel,
+                ));
+            }
             let (new_download_status, wait_result) = self
                 .shared
                 .cond
@@ -759,6 +783,7 @@ mod tests {
                 cond: Condvar::new(),
                 download_status: Mutex::new(AudioFileDownloadStatus {
                     failures: 0,
+                    closed: false,
                     requested: downloaded.clone(),
                     downloaded,
                 }),
@@ -786,6 +811,31 @@ mod tests {
         headers.insert(CONTENT_RANGE, "bytes 5-7/8".parse().unwrap());
         let (span, total) = content_range(&headers).unwrap();
         assert_eq!((span.start, span.length, total), (5, 3, 8));
+    }
+
+    #[test]
+    fn closing_a_stream_wakes_a_blocked_reader_and_prevents_new_waits() {
+        let mut reader = stream(&NamedTempFile::new().unwrap(), 64);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        reader.stream_loader_command_tx = tx;
+        {
+            let mut status = reader.shared.download_status.lock().unwrap();
+            status.requested = RangeSet::new();
+            status.downloaded = RangeSet::new();
+        }
+        let mut audio = AudioFile::Streaming(reader);
+        let ctl = audio.get_stream_loader_controller().unwrap();
+        let worker = std::thread::spawn(move || audio.read_exact(&mut [0; 4]));
+        assert!(matches!(
+            rx.blocking_recv(),
+            Some(StreamLoaderCommand::Fetch(_))
+        ));
+        ctl.close();
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(ctl.fetch_next_and_wait(64, 4).is_err());
     }
 
     #[test]

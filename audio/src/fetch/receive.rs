@@ -274,6 +274,13 @@ enum ControlFlow {
     SkipPrefetch,
 }
 
+impl Drop for AudioFileFetch {
+    fn drop(&mut self) {
+        // Include early exits such as request creation and disk write errors.
+        self.shared.close_download();
+    }
+}
+
 impl AudioFileFetch {
     fn start(&mut self, request: StreamingRequest) {
         let (tx, rx) = oneshot::channel();
