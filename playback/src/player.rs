@@ -2722,6 +2722,7 @@ struct Subfile<T: Read + Seek> {
     stream: T,
     offset: u64,
     length: u64,
+    position: u64,
 }
 
 impl<T: Read + Seek> Subfile<T> {
@@ -2732,35 +2733,38 @@ impl<T: Read + Seek> Subfile<T> {
         Ok(Subfile {
             stream,
             offset,
-            length,
+            // The decoder sees only the payload. Treat a truncated header
+            // as an empty stream so the cached decode retry still runs.
+            length: length.saturating_sub(offset),
+            position: 0,
         })
     }
 }
 
 impl<T: Read + Seek> Read for Subfile<T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.read(buf)
+        let read = self.stream.read(buf)?;
+        self.position += read as u64;
+        Ok(read)
     }
 }
 
 impl<T: Read + Seek> Seek for Subfile<T> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let pos = match pos {
-            SeekFrom::Start(offset) => SeekFrom::Start(offset + self.offset),
-            SeekFrom::End(offset) => {
-                if (self.length as i64 - offset) < self.offset as i64 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "newpos would be < self.offset",
-                    ));
-                }
-                pos
-            }
-            _ => pos,
-        };
+        let target = match pos {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::End(delta) => self.length.checked_add_signed(delta),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+        }
+        .and_then(|position| self.offset.checked_add(position))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid payload seek"))?;
 
-        let newpos = self.stream.seek(pos)?;
-        Ok(newpos - self.offset)
+        self.position = self
+            .stream
+            .seek(SeekFrom::Start(target))?
+            .checked_sub(self.offset)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "seek before payload"))?;
+        Ok(self.position)
     }
 }
 
@@ -2780,6 +2784,45 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subfile_positions_exclude_the_spotify_header() -> io::Result<()> {
+        let mut file = Subfile::new(io::Cursor::new(b"hdrmusic"), 3, 8)?;
+        assert_eq!(file.byte_len(), Some(5));
+        let mut buf = [0; 2];
+        file.read_exact(&mut buf)?;
+        assert_eq!(&buf, b"mu");
+        assert_eq!(file.seek(SeekFrom::Current(-1))?, 1);
+        for invalid in [
+            SeekFrom::Current(-2),
+            SeekFrom::End(-6),
+            SeekFrom::Start(u64::MAX),
+        ] {
+            assert_eq!(
+                file.seek(invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        file.read_exact(&mut buf)?;
+        assert_eq!(&buf, b"us");
+        assert_eq!(file.seek(SeekFrom::End(-2))?, 3);
+        file.read_exact(&mut buf)?;
+        assert_eq!(&buf, b"ic");
+        assert_eq!(file.seek(SeekFrom::End(1))?, 6);
+        file.rewind()?;
+        assert_eq!(file.read(&mut buf)?, 2);
+        assert_eq!(&buf, b"mu");
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_spotify_header_exposes_an_empty_payload() -> io::Result<()> {
+        let mut file = Subfile::new(io::Cursor::new(b"hd"), 3, 2)?;
+        assert_eq!(file.byte_len(), Some(0));
+        assert_eq!(file.seek(SeekFrom::End(0))?, 0);
+        assert_eq!(file.read(&mut [0])?, 0);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_blocked_preload_cannot_delay_playback_or_run_superseded_work() {
