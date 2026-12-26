@@ -913,10 +913,10 @@ impl Default for PreparationWorkers {
 }
 
 impl PreparationWorkers {
-    fn submit<T: Send + 'static>(
+    fn submit<T: Send + 'static, F: Future<Output = Option<T>>>(
         &self,
         kind: LoadKind,
-        load: impl Future<Output = Option<T>> + Send + 'static,
+        make_load: impl FnOnce() -> F + Send + 'static,
     ) -> impl Future<Output = Result<T, ()>> + Send + 'static {
         let lane = match kind {
             LoadKind::Playback => self.playback.clone(),
@@ -929,7 +929,11 @@ impl PreparationWorkers {
             let (tx, rx) = oneshot::channel();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                tokio::runtime::Handle::current().block_on(run_pending_load(tx, load));
+                // Keep the large decoder future off the player thread and
+                // avoid building it at all for superseded selections.
+                if !tx.is_closed() {
+                    tokio::runtime::Handle::current().block_on(run_pending_load(tx, make_load()));
+                }
             });
             rx.await.map_err(|_| ())
         }
@@ -2539,7 +2543,7 @@ impl PlayerInternal {
             local_file_lookup: self.local_file_lookup.clone(),
         };
 
-        let result = self.preparation.submit(kind, async move {
+        let result = self.preparation.submit(kind, move || async move {
             loader.load_track(spotify_uri, position_ms).await
         });
         async move {
@@ -2768,19 +2772,19 @@ mod tests {
         let workers = PreparationWorkers::default();
         let (ready, started) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
-        let preload = tokio::spawn(workers.submit(LoadKind::Preload, async move {
+        let preload = tokio::spawn(workers.submit(LoadKind::Preload, move || async move {
             ready.send(()).unwrap();
             blocked.recv_timeout(Duration::from_secs(5)).unwrap();
             Some(7)
         }));
         started.await.unwrap();
         let (sent, mut received) = oneshot::channel();
-        let stale = workers.submit(LoadKind::Preload, async move {
+        let stale = workers.submit(LoadKind::Preload, move || async move {
             let _ = sent.send(());
             Some(0)
         });
         assert!(stale.now_or_never().is_none());
-        let play = workers.submit(LoadKind::Playback, async { Some(42) });
+        let play = workers.submit(LoadKind::Playback, move || async { Some(42) });
         let result = tokio::time::timeout(Duration::from_secs(2), play).await;
         release.send(()).unwrap();
         assert_eq!(result.unwrap(), Ok(42));
@@ -2796,14 +2800,14 @@ mod tests {
         let workers = PreparationWorkers::default();
         let (ready, started) = oneshot::channel();
         let (mut tx, rx) = oneshot::channel::<u32>();
-        let mut loading = Box::pin(workers.submit(LoadKind::Playback, async move {
+        let mut loading = Box::pin(workers.submit(LoadKind::Playback, move || async move {
             ready.send(()).unwrap();
             rx.await.ok()
         }));
         assert!(loading.as_mut().now_or_never().is_none());
         started.await.unwrap();
         drop(loading);
-        let play = workers.submit(LoadKind::Playback, async { Some(9) });
+        let play = workers.submit(LoadKind::Playback, move || async { Some(9) });
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), play)
                 .await
@@ -2820,7 +2824,7 @@ mod tests {
         let workers = PreparationWorkers::default();
         let (ready, started) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
-        let mut loading = Box::pin(workers.submit(LoadKind::Playback, async move {
+        let mut loading = Box::pin(workers.submit(LoadKind::Playback, move || async move {
             ready.send(()).unwrap();
             blocked.recv_timeout(Duration::from_secs(5)).unwrap();
             Some(1)
@@ -2828,7 +2832,7 @@ mod tests {
         assert!(loading.as_mut().now_or_never().is_none());
         started.await.unwrap();
         drop(loading);
-        let replacement = workers.submit(LoadKind::Playback, async { Some(2) });
+        let replacement = workers.submit(LoadKind::Playback, move || async { Some(2) });
         let result = tokio::time::timeout(Duration::from_secs(2), replacement).await;
         release.send(()).unwrap();
         assert_eq!(result.unwrap(), Ok(2));
