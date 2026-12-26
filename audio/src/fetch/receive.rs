@@ -160,6 +160,14 @@ async fn download(
             break 'response Err(AudioFileError::StatusCode(code).into());
         }
 
+        // Check the exact placement before exposing any prefix to the decoder.
+        match super::content_range(response.headers()) {
+            Ok((range, total))
+                if range.start == request.offset
+                    && range.length == request.length
+                    && total == shared.file_size => {}
+            _ => break 'response Err(Error::data_loss("unexpected audio content range")),
+        }
         receive_body(
             response.into_body().into_data_stream(),
             file_data_tx,

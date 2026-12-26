@@ -435,6 +435,25 @@ impl AudioFile {
     }
 }
 
+fn content_range(headers: &hyper::HeaderMap) -> Result<(Range, usize), Error> {
+    let value = headers
+        .get(CONTENT_RANGE)
+        .ok_or(AudioFileError::Header)?
+        .to_str()?;
+    let (unit, bounds) = value.split_once(' ').ok_or(AudioFileError::Header)?;
+    let (span, total) = bounds.split_once('/').ok_or(AudioFileError::Header)?;
+    let (start, end) = span.split_once('-').ok_or(AudioFileError::Header)?;
+    let (start, end, total) = (
+        start.parse::<usize>()?,
+        end.parse::<usize>()?,
+        total.parse::<usize>()?,
+    );
+    if !unit.eq_ignore_ascii_case("bytes") || start > end || end >= total {
+        return Err(Error::data_loss("invalid audio content range"));
+    }
+    Ok((Range::new(start, end - start + 1), total))
+}
+
 impl AudioFileStreaming {
     pub async fn open(
         session: Session,
@@ -491,21 +510,16 @@ impl AudioFileStreaming {
             return Err(AudioFileError::StatusCode(code).into());
         }
 
-        let header_value = response
-            .headers()
-            .get(CONTENT_RANGE)
-            .ok_or(AudioFileError::Header)?;
-        let str_value = header_value.to_str()?;
-        let hyphen_index = str_value.find('-').unwrap_or_default();
-        let slash_index = str_value.find('/').unwrap_or_default();
-        let upper_bound: usize = str_value[hyphen_index + 1..slash_index].parse()?;
-        let file_size = str_value[slash_index + 1..].parse()?;
+        let (initial, file_size) = content_range(response.headers())?;
+        if initial.start != 0 || initial.length > minimum_download_size {
+            return Err(Error::data_loss("unexpected initial audio range"));
+        }
 
         let initial_request = StreamingRequest {
             streamer,
             initial_response: Some(response),
             offset: 0,
-            length: upper_bound + 1,
+            length: initial.length,
         };
 
         let shared = Arc::new(AudioFileShared {
@@ -722,6 +736,24 @@ mod tests {
                 throughput: AtomicUsize::new(0),
             }),
         }
+    }
+
+    #[test]
+    fn content_ranges_require_valid_inclusive_bounds() {
+        let mut headers = hyper::HeaderMap::new();
+        for invalid in [
+            "bytes 2-1/3",
+            "bytes 0-3/3",
+            "bytes 0-1",
+            "bytes /",
+            "bytes 0-18446744073709551615/1",
+        ] {
+            headers.insert(CONTENT_RANGE, invalid.parse().unwrap());
+            assert!(content_range(&headers).is_err());
+        }
+        headers.insert(CONTENT_RANGE, "bytes 5-7/8".parse().unwrap());
+        let (span, total) = content_range(&headers).unwrap();
+        assert_eq!((span.start, span.length, total), (5, 3, 8));
     }
 
     #[test]
