@@ -100,6 +100,7 @@ struct SessionInternal {
     config: SessionConfig,
     data: RwLock<SessionData>,
 
+    requests: crate::requests::Requests,
     http_client: HttpClient,
     tx_connection: OnceLock<mpsc::UnboundedSender<(u8, Vec<u8>)>>,
 
@@ -145,6 +146,7 @@ impl Session {
             config,
             data: RwLock::new(session_data),
             http_client,
+            requests: Default::default(),
             tx_connection: OnceLock::new(),
             cache: cache.map(Arc::new),
             apresolver: OnceLock::new(),
@@ -302,6 +304,10 @@ impl Session {
         self.0
             .channel
             .get_or_init(|| ChannelManager::new(self.weak()))
+    }
+
+    pub(crate) fn requests(&self) -> &crate::requests::Requests {
+        &self.0.requests
     }
 
     pub fn http_client(&self) -> &HttpClient {

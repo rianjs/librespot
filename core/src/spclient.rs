@@ -626,6 +626,28 @@ impl SpClient {
     }
 
     pub async fn get_metadata(&self, kind: ExtensionKind, id: &SpotifyUri) -> SpClientResult {
+        let session = self.session();
+        // Keep completed cache hits off the shared-request path. Check again
+        // inside the winning future in case a concurrent miss just completed.
+        if let (ExtensionKind::TRACK_V4, SpotifyUri::Track { id }) = (kind, id) {
+            if !session.config().track_metadata_ttl.is_zero() && !session.is_invalid() {
+                if let Some(hit) = self.lock(|inner| inner.tracks.get(*id, Instant::now())) {
+                    return Ok(hit);
+                }
+            }
+        }
+        let client = self.clone();
+        let uri = id.clone();
+        session
+            .requests()
+            .metadata
+            .run((kind.value(), id.clone()), async move {
+                client.fetch_metadata(kind, &uri).await
+            })
+            .await
+    }
+
+    async fn fetch_metadata(&self, kind: ExtensionKind, id: &SpotifyUri) -> SpClientResult {
         let cache = match (kind, id) {
             (ExtensionKind::TRACK_V4, SpotifyUri::Track { id }) => {
                 let session = self.session();
@@ -1038,6 +1060,42 @@ impl SpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn metadata_subscribers_follow_their_session_and_extension() {
+        use futures_util::FutureExt;
+        let one = crate::Session::new(Default::default(), None);
+        let two = crate::Session::new(Default::default(), None);
+        let uri = SpotifyUri::Track {
+            id: SpotifyId { id: 7 },
+        };
+        let track = ExtensionKind::TRACK_V4;
+        let files = ExtensionKind::AUDIO_FILES;
+        let mut replies = Vec::new();
+        let mut leaders = Vec::new();
+        let mut followers = Vec::new();
+        for (session, kind) in [(&one, track), (&two, track), (&one, files)] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut leader = Box::pin(
+                session
+                    .requests()
+                    .metadata
+                    .run((kind.value(), uri.clone()), async move { Ok(rx.await?) }),
+            );
+            assert!(leader.as_mut().now_or_never().is_none());
+            let mut follower = Box::pin(session.spclient().get_metadata(kind, &uri));
+            assert!(follower.as_mut().now_or_never().is_none());
+            leaders.push(leader);
+            followers.push(follower);
+            replies.push(tx);
+        }
+        drop(leaders);
+        for (i, (reply, follower)) in replies.into_iter().zip(followers).enumerate() {
+            let bytes = Bytes::from(vec![i as u8]);
+            reply.send(bytes.clone()).unwrap();
+            assert_eq!(follower.await.unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn track_expiry_requires_both_online_lifetimes_and_caps_the_shorter_one() {

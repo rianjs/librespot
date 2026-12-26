@@ -54,6 +54,7 @@ futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = [
     "alloc",
     "bilock",
+    "std",
     "unstable",
 ] }
 governor = { version = "0.10", default-features = false, features = ["std"] }
