@@ -1862,9 +1862,17 @@ impl PlayerInternal {
                         }
                     }
 
-                    if let Err(e) = self.sink.write(packet, &mut self.converter) {
-                        error!("{e}");
-                        self.handle_pause();
+                    match self.sink.write_reusable(packet, &mut self.converter) {
+                        Ok(Some(samples)) => {
+                            if let PlayerState::Playing { decoder, .. } = &mut self.state {
+                                decoder.recycle_samples(samples);
+                            }
+                        }
+                        Ok(None) => (),
+                        Err(e) => {
+                            error!("{e}");
+                            self.handle_pause();
+                        }
                     }
                 }
             }

@@ -18,6 +18,7 @@ pub struct SymphoniaDecoder {
     probe_result: ProbeResult,
     decoder: Box<dyn Decoder>,
     sample_buffer: Option<SampleBuffer<f64>>,
+    recycled: Vec<f64>,
 }
 
 #[derive(Default)]
@@ -89,6 +90,7 @@ impl SymphoniaDecoder {
             // We set the sample buffer when decoding the first full packet,
             // whose duration is also the ideal sample buffer size.
             sample_buffer: None,
+            recycled: Vec::new(),
         })
     }
 
@@ -190,6 +192,7 @@ impl SymphoniaDecoder {
 }
 
 fn interleave(left: &[f32], right: &[f32], out: &mut Vec<f64>) {
+    out.clear();
     out.extend(
         left.iter()
             .zip(right)
@@ -198,6 +201,10 @@ fn interleave(left: &[f32], right: &[f32], out: &mut Vec<f64>) {
 }
 
 impl AudioDecoder for SymphoniaDecoder {
+    fn recycle_samples(&mut self, samples: Vec<f64>) {
+        self.recycled = samples;
+    }
+
     fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError> {
         // "Saturate" the position_ms to the duration of the track if it exceeds it.
         let mut target = Duration::from_millis(position_ms.into());
@@ -255,7 +262,7 @@ impl AudioDecoder for SymphoniaDecoder {
                     // outgoing packet, keeping the general conversion for e.g. FLAC.
                     if let AudioBufferRef::F32(ref channels) = decoded {
                         if channels.spec().channels.count() == 2 {
-                            let mut samples = Vec::with_capacity(channels.frames() * 2);
+                            let mut samples = std::mem::take(&mut self.recycled);
                             interleave(channels.chan(0), channels.chan(1), &mut samples);
                             return Ok(Some((packet_position, AudioPacket::Samples(samples))));
                         }
@@ -271,7 +278,10 @@ impl AudioDecoder for SymphoniaDecoder {
                     };
 
                     sample_buffer.copy_interleaved_ref(decoded);
-                    let samples = AudioPacket::Samples(sample_buffer.samples().to_vec());
+                    let mut samples = std::mem::take(&mut self.recycled);
+                    samples.clear();
+                    samples.extend_from_slice(sample_buffer.samples());
+                    let samples = AudioPacket::Samples(samples);
 
                     return Ok(Some((packet_position, samples)));
                 }
@@ -290,6 +300,18 @@ impl AudioDecoder for SymphoniaDecoder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shorter_packets_reuse_storage_without_playing_the_previous_tail() {
+        let mut samples = vec![99.0; 2048];
+        let allocation = samples.as_ptr();
+        super::interleave(&[1.0, 2.0], &[3.0, 4.0], &mut samples);
+        assert_eq!(samples, [1.0, 3.0, 2.0, 4.0]);
+        assert_eq!(samples.as_ptr(), allocation);
+        super::interleave(&[], &[], &mut samples);
+        assert!(samples.is_empty());
+        assert_eq!(samples.as_ptr(), allocation);
+    }
+
     #[test]
     fn stereo_conversion_preserves_order_sign_and_headroom() {
         let mut samples = Vec::new();

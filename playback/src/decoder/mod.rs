@@ -77,6 +77,10 @@ impl Deref for AudioPacketPosition {
 pub trait AudioDecoder {
     fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError>;
     fn next_packet(&mut self) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>>;
+
+    /// Reuse PCM storage returned by a synchronous sink. Other decoders
+    /// (including passthrough) can ignore this hint.
+    fn recycle_samples(&mut self, _samples: Vec<f64>) {}
 }
 
 impl From<DecoderError> for librespot_core::error::Error {

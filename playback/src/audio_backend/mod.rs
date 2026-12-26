@@ -40,6 +40,17 @@ pub trait Sink {
         Ok(())
     }
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()>;
+
+    /// Sinks that finish consuming PCM synchronously may return its allocation
+    /// to the decoder. By default the sink keeps ownership as in `write`.
+    fn write_reusable(
+        &mut self,
+        packet: AudioPacket,
+        converter: &mut Converter,
+    ) -> SinkResult<Option<Vec<f64>>> {
+        self.write(packet, converter)?;
+        Ok(None)
+    }
 }
 
 pub type SinkBuilder = fn(Option<String>, AudioFormat) -> Box<dyn Sink>;
