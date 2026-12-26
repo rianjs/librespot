@@ -145,6 +145,7 @@ pub struct StreamingRequest {
 #[derive(Debug)]
 pub enum StreamLoaderCommand {
     Prioritize(usize),
+    Buffer { window: Range, wait: usize },
     Fetch(Range), // signal the stream loader to fetch a range of the file
     Close,        // terminate and don't load any more data
 }
@@ -229,14 +230,26 @@ impl StreamLoaderController {
                 .download_status
                 .lock()
                 .expect(DOWNLOAD_STATUS_POISON_MSG);
+            let wait = wait.min(range.length);
             if download_status
+                .downloaded
+                .contained_length_from_value(range.start)
+                < wait
+            {
+                // The cursor can be cached while the rest of the resume buffer
+                // is queued behind an unrelated download.
+                self.send_stream_loader_command(StreamLoaderCommand::Buffer {
+                    window: range,
+                    wait,
+                });
+            } else if download_status
                 .requested
                 .contained_length_from_value(range.start)
                 < range.length
             {
                 self.fetch(range);
             }
-            range.length = wait.min(range.length);
+            range.length = wait;
             let download_timeout = AudioFetchParams::get().download_timeout;
             let mut failures = download_status.failures;
             let mut retried = false;
@@ -270,7 +283,10 @@ impl StreamLoaderController {
                             return Err(Error::unavailable("audio range retry failed"));
                         }
                         retried = true;
-                        self.fetch(range);
+                        self.send_stream_loader_command(StreamLoaderCommand::Buffer {
+                            window: range,
+                            wait,
+                        });
                     }
                 }
             }
@@ -769,7 +785,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn stream(file: &NamedTempFile, size: usize) -> AudioFileStreaming {
+    pub(super) fn stream(file: &NamedTempFile, size: usize) -> AudioFileStreaming {
         let mut downloaded = RangeSet::new();
         downloaded.add_range(&Range::new(0, size));
         AudioFileStreaming {

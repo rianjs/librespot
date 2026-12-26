@@ -331,7 +331,7 @@ impl AudioFileFetch {
         Ok(())
     }
 
-    fn download_range(&mut self, offset: usize, mut length: usize) -> AudioFileResult {
+    fn download_range(&mut self, offset: usize, mut length: usize, wait: usize) -> AudioFileResult {
         if length < self.params.minimum_download_size {
             length = self.params.minimum_download_size;
         }
@@ -357,6 +357,14 @@ impl AudioFileFetch {
             .lock()
             .expect(DOWNLOAD_STATUS_POISON_MSG);
 
+        if wait > 0 {
+            let ready = download_status
+                .downloaded
+                .contained_length_from_value(offset);
+            if ready < wait {
+                self.queue.priority = Some(offset + ready);
+            }
+        }
         ranges_to_request.subtract_range_set(&download_status.requested);
 
         for range in ranges_to_request.iter() {
@@ -393,13 +401,13 @@ impl AudioFileFetch {
             let range = tail_end.get_range(0);
             let offset = range.start;
             let length = min(range.length, bytes);
-            self.download_range(offset, length)?;
+            self.download_range(offset, length, 0)?;
         } else if !missing_data.is_empty() {
             // ok, the tail is downloaded, download something fom the beginning.
             let range = missing_data.get_range(0);
             let offset = range.start;
             let length = min(range.length, bytes);
-            self.download_range(offset, length)?;
+            self.download_range(offset, length, 0)?;
         }
 
         Ok(())
@@ -540,7 +548,10 @@ impl AudioFileFetch {
         match cmd {
             StreamLoaderCommand::Prioritize(position) => self.queue.priority = Some(position),
             StreamLoaderCommand::Fetch(request) => {
-                self.download_range(request.start, request.length)?
+                self.download_range(request.start, request.length, 0)?
+            }
+            StreamLoaderCommand::Buffer { window, wait } => {
+                self.download_range(window.start, window.length, wait)?
             }
             StreamLoaderCommand::Close => return Ok(ControlFlow::Break),
         }
@@ -669,6 +680,46 @@ pub(super) async fn audio_file_fetch(
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    #[tokio::test]
+    async fn resume_promotes_the_gap_after_a_cached_prefix() {
+        let file = NamedTempFile::new().unwrap();
+        let reader = super::super::tests::stream(&file, 524_288);
+        {
+            let mut status = reader.shared.download_status.lock().unwrap();
+            status
+                .downloaded
+                .subtract_range(&Range::new(65_536, 458_752));
+        }
+        let (tx, mut rx) = oneshot::channel();
+        let mut fetch = AudioFileFetch {
+            queue: DownloadQueue {
+                pending: VecDeque::from([Range::new(65_536, 131_072)]),
+                active: Some(Range::new(196_608, 327_680)),
+                interrupt: Some(tx),
+                priority: None,
+            },
+            session: Session::new(Default::default(), None),
+            shared: reader.shared,
+            output: None,
+            file_data_tx: mpsc::channel(1).0,
+            complete_tx: None,
+            network_response_times: Vec::new(),
+            params: AudioFetchParams::default(),
+        };
+        // A nearby target should leave the active connection alone.
+        fetch.download_range(196_609, 65_536, 20_000).unwrap();
+        fetch.dispatch().unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        fetch.download_range(61_440, 65_536, 20_000).unwrap();
+        fetch.dispatch().unwrap();
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(fetch.queue.priority, Some(65_536));
+        assert_eq!(fetch.queue.pending.len(), 1);
+    }
 
     #[test]
     fn seek_runs_before_backfill_and_preserves_the_unread_prefix() {
