@@ -1119,22 +1119,20 @@ impl PlayerTrackLoader {
 
         let bytes_per_second = self.stream_data_rate(format)?;
 
-        // This is only a loop to be able to reload the file if an error occurred
-        // while opening a cached file.
-        loop {
-            let prepared = prepare_audio(
-                AudioFile::open(&self.session, file_id, bytes_per_second),
-                self.session.audio_key().request(track_id, file_id),
-            )
-            .await;
-            let (encrypted_file, key) = match prepared {
-                Ok(prepared) => prepared,
-                Err(e) => {
-                    error!("Unable to load encrypted file: {e:?}");
-                    return None;
-                }
-            };
+        let open = || AudioFile::open(&self.session, file_id, bytes_per_second);
+        let prepared =
+            prepare_audio(open(), self.session.audio_key().request(track_id, file_id)).await;
+        let (mut encrypted_file, key) = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                error!("Unable to load encrypted file: {e:?}");
+                return None;
+            }
+        };
 
+        // A corrupt cache entry can require a fresh copy of exactly this file.
+        // Keep the key local to this load and restart decryption from byte zero.
+        loop {
             let is_cached = encrypted_file.is_cached();
 
             let stream_loader_controller = encrypted_file.get_stream_loader_controller().ok()?;
@@ -1221,7 +1219,13 @@ impl PlayerTrackLoader {
                         }
                     }
 
-                    // Just try it again
+                    encrypted_file = match open().await {
+                        Ok(file) => file,
+                        Err(e) => {
+                            error!("Unable to reopen encrypted file: {e:?}");
+                            return None;
+                        }
+                    };
                     continue;
                 }
                 Err(e) => {
