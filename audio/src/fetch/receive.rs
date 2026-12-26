@@ -184,9 +184,10 @@ impl AudioFileFetch {
             length = max(length, throughput);
         }
 
-        if offset + length > self.shared.file_size {
-            length = self.shared.file_size - offset;
+        if offset >= self.shared.file_size {
+            return Ok(());
         }
+        length = length.min(self.shared.file_size - offset);
         let mut ranges_to_request = RangeSet::new();
         ranges_to_request.add_range(&Range::new(offset, length));
 
@@ -249,7 +250,7 @@ impl AudioFileFetch {
         let read_position = self.shared.read_position();
         tail_end.add_range(&Range::new(
             read_position,
-            self.shared.file_size - read_position,
+            self.shared.file_size.saturating_sub(read_position),
         ));
         let tail_end = tail_end.intersection(&missing_data);
 

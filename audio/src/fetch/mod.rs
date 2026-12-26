@@ -176,7 +176,7 @@ impl StreamLoaderController {
                     .downloaded
                     .contained_length_from_value(range.start)
         } else {
-            range.length <= self.len() - range.start
+            range.length <= self.len().saturating_sub(range.start)
         }
     }
 
@@ -184,7 +184,10 @@ impl StreamLoaderController {
         match self.stream_shared {
             Some(ref shared) => {
                 let read_position = shared.read_position();
-                self.range_available(Range::new(read_position, self.len() - read_position))
+                self.range_available(Range::new(
+                    read_position,
+                    self.len().saturating_sub(read_position),
+                ))
             }
             None => true,
         }
@@ -214,7 +217,7 @@ impl StreamLoaderController {
         if range.start >= self.len() {
             range.length = 0;
         } else if range.end() > self.len() {
-            range.length = self.len() - range.start;
+            range.length = self.len().saturating_sub(range.start);
         }
 
         self.fetch(range);
@@ -614,7 +617,6 @@ impl Read for AudioFileStreaming {
 
         drop(download_status);
 
-        self.position = self.read_file.seek(SeekFrom::Start(offset as u64))?;
         let read_len = min(length, available_length);
         let read_len = self.read_file.read(&mut output[..read_len])?;
 
@@ -629,14 +631,15 @@ impl Seek for AudioFileStreaming {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         // If we are already at this position, we don't need to switch download mode.
         // These checks and locks are less expensive than interrupting streaming.
-        let current_position = self.position as i64;
+        let current_position = self.position;
         let requested_pos = match pos {
-            SeekFrom::Start(pos) => pos as i64,
-            SeekFrom::End(pos) => self.shared.file_size as i64 - pos - 1,
-            SeekFrom::Current(pos) => current_position + pos,
-        };
+            SeekFrom::Start(pos) => Some(pos),
+            SeekFrom::End(pos) => (self.shared.file_size as u64).checked_add_signed(pos),
+            SeekFrom::Current(pos) => current_position.checked_add_signed(pos),
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid stream seek"))?;
         if requested_pos == current_position {
-            return Ok(current_position as u64);
+            return Ok(current_position);
         }
 
         // Again if we have already downloaded this part.
@@ -659,14 +662,17 @@ impl Seek for AudioFileStreaming {
             }
         }
 
-        self.position = self.read_file.seek(pos)?;
-        self.shared.set_read_position(self.position);
+        let result = self.read_file.seek(pos);
+        if let Ok(position) = result {
+            self.position = position;
+            self.shared.set_read_position(position);
+        }
 
         if !available && was_streaming {
             self.shared.set_download_streaming(true);
         }
 
-        Ok(self.position)
+        result
     }
 }
 
@@ -685,5 +691,65 @@ impl Seek for AudioFile {
             AudioFile::Cached(ref mut file) => file.seek(pos),
             AudioFile::Streaming(ref mut file) => file.seek(pos),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn stream(file: &NamedTempFile, size: usize) -> AudioFileStreaming {
+        let mut downloaded = RangeSet::new();
+        downloaded.add_range(&Range::new(0, size));
+        AudioFileStreaming {
+            read_file: file.reopen().unwrap(),
+            position: 0,
+            stream_loader_command_tx: mpsc::unbounded_channel().0,
+            shared: Arc::new(AudioFileShared {
+                cdn_url: String::new(),
+                file_size: size,
+                bytes_per_second: 20000,
+                cond: Condvar::new(),
+                download_status: Mutex::new(AudioFileDownloadStatus {
+                    requested: downloaded.clone(),
+                    downloaded,
+                }),
+                download_streaming: AtomicBool::new(true),
+                download_slots: Semaphore::new(1),
+                ping_time_ms: AtomicUsize::new(0),
+                read_position: AtomicUsize::new(0),
+                throughput: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    #[test]
+    fn reads_follow_the_reader_even_when_the_writer_seeks() -> io::Result<()> {
+        let mut writer = NamedTempFile::new()?;
+        writer.write_all(b"abcdefgh")?;
+        let mut reader = stream(&writer, 8);
+        let mut buf = [0; 3];
+        reader.read_exact(&mut buf)?;
+        assert_eq!(&buf, b"abc");
+        writer.seek(SeekFrom::Start(6))?;
+        writer.write_all(b"GH")?;
+        reader.read_exact(&mut buf)?;
+        assert_eq!(&buf, b"def");
+        assert_eq!(reader.read(&mut buf)?, 2);
+        assert_eq!(&buf[..2], b"GH");
+        assert_eq!(reader.read(&mut buf)?, 0);
+        reader.seek(SeekFrom::Current(-4))?;
+        reader.read_exact(&mut buf)?;
+        assert_eq!(&buf, b"efG");
+        assert_eq!(reader.seek(SeekFrom::End(-1))?, 7);
+        assert_eq!(reader.seek(SeekFrom::End(0))?, 8);
+        assert!(reader.seek(SeekFrom::Current(-9)).is_err());
+        assert_eq!(reader.seek(SeekFrom::End(1))?, 9);
+        assert_eq!(reader.read(&mut buf)?, 0);
+        reader.rewind()?;
+        reader.read_exact(&mut buf)?;
+        assert_eq!(&buf, b"abc");
+        Ok(())
     }
 }
