@@ -2465,16 +2465,14 @@ impl PlayerInternal {
             ..
         } = self.state
         {
-            let read_ahead_during_playback = AudioFetchParams::get().read_ahead_during_playback;
-            // Request our read ahead range
-            let request_data_length =
-                (read_ahead_during_playback.as_secs_f32() * bytes_per_second as f32) as usize;
-
-            // Request the part we want to wait for blocking. This effectively means we wait for the previous request to partially complete.
-            let wait_for_data_length =
-                (read_ahead_during_playback.as_secs_f32() * bytes_per_second as f32) as usize;
-
-            stream_loader_controller.fetch_next_and_wait(request_data_length, wait_for_data_length)
+            // Resume after the short buffer is ready while the rest downloads.
+            let params = AudioFetchParams::get();
+            let bytes =
+                |duration: Duration| (duration.as_secs_f32() * bytes_per_second as f32) as usize;
+            stream_loader_controller.fetch_next_and_wait(
+                bytes(params.read_ahead_during_playback),
+                bytes(params.read_ahead_before_playback),
+            )
         } else {
             Ok(())
         }

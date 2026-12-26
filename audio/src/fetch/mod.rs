@@ -210,23 +210,32 @@ impl StreamLoaderController {
         self.send_stream_loader_command(StreamLoaderCommand::Fetch(range));
     }
 
-    pub fn fetch_blocking(&self, mut range: Range) -> AudioFileResult {
-        // signal the stream loader to tech a range of the file and block until it is loaded.
+    pub fn fetch_blocking(&self, range: Range) -> AudioFileResult {
+        self.fetch_and_wait(range, range.length)
+    }
 
-        // ensure the range is within the file's bounds.
-        if range.start >= self.len() {
-            range.length = 0;
-        } else if range.end() > self.len() {
-            range.length = self.len().saturating_sub(range.start);
+    fn fetch_and_wait(&self, mut range: Range, wait: usize) -> AudioFileResult {
+        range.length = range
+            .length
+            .max(wait)
+            .min(self.len().saturating_sub(range.start));
+        if range.length == 0 {
+            return Ok(());
         }
-
-        self.fetch(range);
 
         if let Some(ref shared) = self.stream_shared {
             let mut download_status = shared
                 .download_status
                 .lock()
                 .expect(DOWNLOAD_STATUS_POISON_MSG);
+            if download_status
+                .requested
+                .contained_length_from_value(range.start)
+                < range.length
+            {
+                self.fetch(range);
+            }
+            range.length = wait.min(range.length);
             let download_timeout = AudioFetchParams::get().download_timeout;
 
             while range.length
@@ -265,21 +274,10 @@ impl StreamLoaderController {
         wait_length: usize,
     ) -> AudioFileResult {
         match self.stream_shared {
-            Some(ref shared) => {
-                let start = shared.read_position();
-
-                let request_range = Range {
-                    start,
-                    length: request_length,
-                };
-                self.fetch(request_range);
-
-                let wait_range = Range {
-                    start,
-                    length: wait_length,
-                };
-                self.fetch_blocking(wait_range)
-            }
+            Some(ref shared) => self.fetch_and_wait(
+                Range::new(shared.read_position(), request_length),
+                wait_length,
+            ),
             None => Ok(()),
         }
     }
@@ -724,6 +722,29 @@ mod tests {
                 throughput: AtomicUsize::new(0),
             }),
         }
+    }
+
+    #[test]
+    fn seek_requests_one_window_and_waits_only_for_the_prefix() {
+        let mut reader = stream(&NamedTempFile::new().unwrap(), 600_000);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        reader.stream_loader_command_tx = tx;
+        {
+            let mut status = reader.shared.download_status.lock().unwrap();
+            let tail = Range::new(20_000, 580_000);
+            status.downloaded.subtract_range(&tail);
+            status.requested.subtract_range(&tail);
+        }
+        let ctl = AudioFile::Streaming(reader)
+            .get_stream_loader_controller()
+            .unwrap();
+        ctl.fetch_next_and_wait(600_000, 20_000).unwrap();
+        let StreamLoaderCommand::Fetch(range) = rx.try_recv().unwrap() else {
+            panic!("expected fetch")
+        };
+        assert_eq!((range.start, range.length), (0, 600_000));
+        ctl.fetch_next_and_wait(0, 20_000).unwrap();
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
