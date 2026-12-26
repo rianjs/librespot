@@ -22,7 +22,7 @@ use crate::{
     config::{Bitrate, NormalisationMethod, NormalisationType, PlayerConfig},
     convert::Converter,
     core::{Error, Session, SpotifyId, SpotifyUri, audio_key::AudioKey, util::SeqGenerator},
-    decoder::{AudioDecoder, AudioPacket, AudioPacketPosition, SymphoniaDecoder},
+    decoder::{AudioDecoder, AudioPacket, AudioPacketPosition, SymphoniaDecoder, VorbisPool},
     local_file::{LocalFileLookup, create_local_file_lookup},
     metadata::audio::{AudioFileFormat, AudioFiles, AudioItem},
     mixer::VolumeGetter,
@@ -67,12 +67,13 @@ struct PlayerInternal {
     config: PlayerConfig,
     commands: mpsc::UnboundedReceiver<PlayerCommand>,
     preparation: PreparationWorkers,
+    vorbis: VorbisPool,
 
     state: PlayerState,
     preload: PlayerPreload,
     sink: Box<dyn Sink>,
-    // Only storage returned by the sink crosses track boundaries. Codec
-    // state and samples belonging to the previous track never do.
+    // Keep empty output storage and at most one reusable Vorbis decoder
+    // across switches. Each new stream gets a fresh reader.
     packet_buffer: Vec<f64>,
     drain_timer: Option<Pin<Box<tokio::time::Sleep>>>,
     sink_status: SinkStatus,
@@ -486,6 +487,7 @@ impl Player {
                 config,
                 commands: cmd_rx,
                 preparation: PreparationWorkers::default(),
+                vorbis: VorbisPool::default(),
 
                 state: PlayerState::Stopped,
                 preload: PlayerPreload::None,
@@ -982,6 +984,7 @@ impl Drop for PendingStream {
 }
 
 struct PlayerTrackLoader {
+    vorbis: VorbisPool,
     stream_tx: Option<oneshot::Sender<StreamLoaderController>>,
     session: Session,
     config: PlayerConfig,
@@ -1220,7 +1223,7 @@ impl PlayerTrackLoader {
             };
 
             let mut symphonia_decoder = |audio_file, format| {
-                SymphoniaDecoder::new(audio_file, format).map(|mut decoder| {
+                SymphoniaDecoder::open(audio_file, format, Some(&self.vorbis)).map(|mut decoder| {
                     // For formats other that Vorbis, we'll try getting normalisation data from
                     // ReplayGain metadata fields, if present.
                     if normalisation_data.is_none() {
@@ -1810,6 +1813,7 @@ impl PlayerInternal {
                 });
                 self.packet_buffer = Vec::new();
                 self.state = PlayerState::Stopped;
+                self.vorbis = VorbisPool::default();
             }
             PlayerState::Stopped => (),
             PlayerState::Invalid => {
@@ -2545,6 +2549,7 @@ impl PlayerInternal {
         let (stream_tx, stream_rx) = oneshot::channel();
         let mut pending = PendingStream(Some(stream_rx));
         let mut loader = PlayerTrackLoader {
+            vorbis: self.vorbis.clone(),
             stream_tx: Some(stream_tx),
             session: self.session.clone(),
             config: self.config.clone(),

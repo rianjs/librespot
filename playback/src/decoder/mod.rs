@@ -9,6 +9,7 @@ pub use passthrough_decoder::PassthroughDecoder;
 
 mod symphonia_decoder;
 pub use symphonia_decoder::SymphoniaDecoder;
+pub(crate) use symphonia_decoder::VorbisPool;
 
 #[derive(Error, Debug)]
 pub enum DecoderError {
