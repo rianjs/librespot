@@ -1,5 +1,6 @@
 use std::{
     cmp::{max, min},
+    collections::VecDeque,
     io::{Seek, SeekFrom, Write},
     sync::Arc,
     time::{Duration, Instant},
@@ -30,6 +31,7 @@ enum ReceivedData {
     Throughput(usize),
     ResponseTime(Duration),
     Data(PartialFileData),
+    Finished(Result<Option<Range>, Error>),
 }
 
 const ONE_SECOND: Duration = Duration::from_secs(1);
@@ -39,12 +41,17 @@ async fn receive_data(
     shared: Arc<AudioFileShared>,
     file_data_tx: mpsc::Sender<ReceivedData>,
     request: StreamingRequest,
+    interrupt: oneshot::Receiver<()>,
 ) -> AudioFileResult {
     // Cancel queued requests, headers, backoff and body reads on track changes.
     tokio::select! {
         biased;
         _ = file_data_tx.closed() => Ok(()),
-        result = download(shared, &file_data_tx, request) => result,
+        result = download(shared, &file_data_tx, request, interrupt) => {
+            // FIFO ordering puts the completion after every accepted chunk.
+            file_data_tx.send(ReceivedData::Finished(result)).await?;
+            Ok(())
+        },
     }
 }
 
@@ -108,10 +115,9 @@ async fn download(
     shared: Arc<AudioFileShared>,
     file_data_tx: &mpsc::Sender<ReceivedData>,
     mut request: StreamingRequest,
-) -> AudioFileResult {
+    mut interrupt: oneshot::Receiver<()>,
+) -> Result<Option<Range>, Error> {
     let mut actual_length = 0;
-
-    let permit = shared.download_slots.acquire().await?;
 
     let request_time = Instant::now();
     let mut measure_ping_time = true;
@@ -126,7 +132,10 @@ async fn download(
 
                 data
             }
-            None => match request.streamer.next().await {
+            None => match tokio::select! {
+                response = request.streamer.next() => response,
+                _ = &mut interrupt => return Ok(Some(Range::new(request.offset, request.length))),
+            } {
                 Some(Ok(response)) => response,
                 Some(Err(e)) => break 'response Err(e.into()),
                 None => break 'response Err(AudioFileError::NoData.into()),
@@ -151,8 +160,7 @@ async fn download(
                         "Rate limiting, retrying in {} seconds...",
                         duration.as_secs()
                     );
-                    // sleeping here means we hold onto this streamer "slot"
-                    // (we don't decrease the number of open requests)
+                    // Seeks must also honor the server's backoff.
                     tokio::time::sleep(duration).await;
                 }
             }
@@ -168,14 +176,12 @@ async fn download(
                     && total == shared.file_size => {}
             _ => break 'response Err(Error::data_loss("unexpected audio content range")),
         }
-        receive_body(
-            response.into_body().into_data_stream(),
-            file_data_tx,
-            request.offset,
-            request.length,
-            &mut actual_length,
-        )
-        .await
+        tokio::select! {
+            result = receive_body(response.into_body().into_data_stream(),
+                file_data_tx, request.offset, request.length, &mut actual_length) => result,
+            _ = interrupt => return Ok(Some(Range::new(request.offset + actual_length,
+                request.length - actual_length))),
+        }
     };
 
     drop(request.streamer);
@@ -204,8 +210,6 @@ async fn download(
         }
     }
 
-    drop(permit);
-
     if let Err(e) = result {
         error!(
             "Streamer error requesting range {} +{}: {:?}",
@@ -214,10 +218,43 @@ async fn download(
         return Err(e);
     }
 
-    Ok(())
+    Ok(None)
+}
+
+#[derive(Default)]
+struct DownloadQueue {
+    pending: VecDeque<Range>,
+    priority: Option<usize>,
+    active: Option<Range>,
+    interrupt: Option<oneshot::Sender<()>>,
+}
+
+impl DownloadQueue {
+    // Split a distant seek out of a queued range. Preserve the skipped prefix
+    // for later cache completion without downloading any published bytes twice.
+    fn next(&mut self, minimum: usize) -> Option<Range> {
+        if let Some(pos) = self.priority {
+            if let Some(index) = self
+                .pending
+                .iter()
+                .position(|r| r.start <= pos && pos < r.end())
+            {
+                let range = self.pending.remove(index)?;
+                self.priority = None;
+                if pos - range.start >= minimum {
+                    self.pending
+                        .push_back(Range::new(range.start, pos - range.start));
+                    return Some(Range::new(pos, range.end() - pos));
+                }
+                return Some(range);
+            }
+        }
+        self.pending.pop_front()
+    }
 }
 
 struct AudioFileFetch {
+    queue: DownloadQueue,
     session: Session,
     shared: Arc<AudioFileShared>,
     output: Option<NamedTempFile>,
@@ -234,11 +271,57 @@ struct AudioFileFetch {
 enum ControlFlow {
     Break,
     Continue,
+    SkipPrefetch,
 }
 
 impl AudioFileFetch {
-    fn has_download_slots_available(&self) -> bool {
-        self.shared.download_slots.available_permits() > 0
+    fn start(&mut self, request: StreamingRequest) {
+        let (tx, rx) = oneshot::channel();
+        self.queue.active = Some(Range::new(request.offset, request.length));
+        self.queue.interrupt = Some(tx);
+        self.session.spawn(receive_data(
+            self.shared.clone(),
+            self.file_data_tx.clone(),
+            request,
+            rx,
+        ));
+    }
+
+    fn dispatch(&mut self) -> AudioFileResult {
+        if let Some(active) = self.queue.active {
+            if let Some(pos) = self.queue.priority {
+                if pos >= active.start
+                    && pos < active.end()
+                    && pos - active.start < self.params.minimum_download_size
+                {
+                    self.queue.priority = None;
+                } else if (pos >= active.start && pos < active.end())
+                    || self
+                        .queue
+                        .pending
+                        .iter()
+                        .any(|r| r.start <= pos && pos < r.end())
+                {
+                    if let Some(tx) = self.queue.interrupt.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        } else if let Some(range) = self.queue.next(self.params.minimum_download_size) {
+            // Construct the HTTP request only when it wins the slot.
+            let streamer = self.session.spclient().stream_from_cdn(
+                &self.shared.cdn_url,
+                range.start,
+                range.length,
+            )?;
+            self.start(StreamingRequest {
+                streamer,
+                initial_response: None,
+                offset: range.start,
+                length: range.length,
+            });
+        }
+        Ok(())
     }
 
     fn download_range(&mut self, offset: usize, mut length: usize) -> AudioFileResult {
@@ -261,9 +344,6 @@ impl AudioFileFetch {
         let mut ranges_to_request = RangeSet::new();
         ranges_to_request.add_range(&Range::new(offset, length));
 
-        // The iteration that follows spawns streamers fast, without awaiting them,
-        // so holding the lock for the entire scope of this function should be faster
-        // then locking and unlocking multiple times.
         let mut download_status = self
             .shared
             .download_status
@@ -272,29 +352,9 @@ impl AudioFileFetch {
 
         ranges_to_request.subtract_range_set(&download_status.requested);
 
-        // TODO : refresh cdn_url when the token expired
-
         for range in ranges_to_request.iter() {
-            let streamer = self.session.spclient().stream_from_cdn(
-                &self.shared.cdn_url,
-                range.start,
-                range.length,
-            )?;
-
             download_status.requested.add_range(range);
-
-            let streaming_request = StreamingRequest {
-                streamer,
-                initial_response: None,
-                offset: range.start,
-                length: range.length,
-            };
-
-            self.session.spawn(receive_data(
-                self.shared.clone(),
-                self.file_data_tx.clone(),
-                streaming_request,
-            ));
+            self.queue.pending.push_back(*range);
         }
 
         Ok(())
@@ -418,7 +478,21 @@ impl AudioFileFetch {
                 // store our new estimate for everyone to see
                 self.shared.set_ping_time(ping_time);
             }
+            ReceivedData::Finished(remainder) => {
+                self.queue.active = None;
+                self.queue.interrupt = None;
+                match remainder {
+                    Ok(Some(range)) => self.queue.pending.push_back(range),
+                    Ok(None) => {}
+                    // Only a waiting reader should retry a failed range.
+                    Err(_) => return Ok(ControlFlow::SkipPrefetch),
+                }
+            }
             ReceivedData::Data(data) => {
+                if let Some(active) = self.queue.active.as_mut() {
+                    active.start += data.data.len();
+                    active.length -= data.data.len();
+                }
                 match self.output.as_mut() {
                     Some(output) => {
                         output.seek(SeekFrom::Start(data.offset as u64))?;
@@ -457,6 +531,7 @@ impl AudioFileFetch {
         cmd: StreamLoaderCommand,
     ) -> Result<ControlFlow, Error> {
         match cmd {
+            StreamLoaderCommand::Prioritize(position) => self.queue.priority = Some(position),
             StreamLoaderCommand::Fetch(request) => {
                 self.download_range(request.start, request.length)?
             }
@@ -504,15 +579,10 @@ pub(super) async fn audio_file_fetch(
         download_status.requested.add_range(&requested_range);
     }
 
-    session.spawn(receive_data(
-        shared.clone(),
-        file_data_tx.clone(),
-        initial_request,
-    ));
-
     let params = AudioFetchParams::get();
 
     let mut fetch = AudioFileFetch {
+        queue: DownloadQueue::default(),
         session: session.clone(),
         shared,
         output: Some(output),
@@ -524,7 +594,9 @@ pub(super) async fn audio_file_fetch(
         params: params.clone(),
     };
 
+    fetch.start(initial_request);
     loop {
+        let mut allow_prefetch = true;
         tokio::select! {
             cmd = stream_loader_command_rx.recv() => {
                 match cmd {
@@ -539,8 +611,10 @@ pub(super) async fn audio_file_fetch(
             data = file_data_rx.recv() => {
                 match data {
                     Some(data) => {
-                        if fetch.handle_file_data(data)? == ControlFlow::Break {
-                            break;
+                        match fetch.handle_file_data(data)? {
+                            ControlFlow::Break => break,
+                            ControlFlow::SkipPrefetch => allow_prefetch = false,
+                            ControlFlow::Continue => {}
                         }
                     }
                     None => break,
@@ -549,7 +623,8 @@ pub(super) async fn audio_file_fetch(
             else => (),
         }
 
-        if fetch.shared.is_download_streaming() && fetch.has_download_slots_available() {
+        fetch.dispatch()?;
+        if allow_prefetch && fetch.shared.is_download_streaming() && fetch.queue.active.is_none() {
             let bytes_pending: usize = {
                 let download_status = fetch
                     .shared
@@ -575,6 +650,7 @@ pub(super) async fn audio_file_fetch(
 
             if bytes_pending < desired_pending_bytes {
                 fetch.pre_fetch_more_data(desired_pending_bytes - bytes_pending)?;
+                fetch.dispatch()?;
             }
         }
     }
@@ -586,6 +662,23 @@ pub(super) async fn audio_file_fetch(
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    #[test]
+    fn seek_runs_before_backfill_and_preserves_the_unread_prefix() {
+        let mut queue = DownloadQueue::default();
+        queue.pending.push_back(Range::new(0, 64));
+        queue.pending.push_back(Range::new(100, 400));
+        queue.priority = Some(300);
+        for (start, length) in [(300, 200), (0, 64), (100, 200)] {
+            let range = queue.next(64).unwrap();
+            assert_eq!((range.start, range.length), (start, length));
+        }
+        assert!(queue.next(64).is_none());
+        queue.pending.push_back(Range::new(100, 400));
+        queue.priority = Some(101);
+        assert_eq!(queue.next(64).unwrap().length, 400);
+        assert!(queue.next(64).is_none());
+    }
 
     #[tokio::test]
     async fn progressive_ranges_are_contiguous_and_bounded() {

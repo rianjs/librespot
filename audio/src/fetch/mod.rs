@@ -18,7 +18,7 @@ use hyper_util::client::legacy::ResponseFuture;
 
 use tempfile::NamedTempFile;
 use thiserror::Error;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use librespot_core::{Error, FileId, Session, cdn_url::CdnUrl};
 
@@ -144,6 +144,7 @@ pub struct StreamingRequest {
 
 #[derive(Debug)]
 pub enum StreamLoaderCommand {
+    Prioritize(usize),
     Fetch(Range), // signal the stream loader to fetch a range of the file
     Close,        // terminate and don't load any more data
 }
@@ -338,7 +339,6 @@ struct AudioFileShared {
     cond: Condvar,
     download_status: Mutex<AudioFileDownloadStatus>,
     download_streaming: AtomicBool,
-    download_slots: Semaphore,
     ping_time_ms: AtomicUsize,
     read_position: AtomicUsize,
     throughput: AtomicUsize,
@@ -541,7 +541,6 @@ impl AudioFileStreaming {
                 downloaded: RangeSet::new(),
             }),
             download_streaming: AtomicBool::new(false),
-            download_slots: Semaphore::new(1),
             ping_time_ms: AtomicUsize::new(0),
             read_position: AtomicUsize::new(0),
             throughput: AtomicUsize::new(0),
@@ -708,6 +707,11 @@ impl Seek for AudioFileStreaming {
         if let Ok(position) = result {
             self.position = position;
             self.shared.set_read_position(position);
+            if !available && position < self.shared.file_size as u64 {
+                let _ = self
+                    .stream_loader_command_tx
+                    .send(StreamLoaderCommand::Prioritize(position as usize));
+            }
         }
 
         if !available && was_streaming {
@@ -759,7 +763,6 @@ mod tests {
                     downloaded,
                 }),
                 download_streaming: AtomicBool::new(true),
-                download_slots: Semaphore::new(1),
                 ping_time_ms: AtomicUsize::new(0),
                 read_position: AtomicUsize::new(0),
                 throughput: AtomicUsize::new(0),
