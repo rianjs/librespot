@@ -23,7 +23,7 @@ use crate::{
     audio_backend::Sink,
     config::{Bitrate, NormalisationMethod, NormalisationType, PlayerConfig},
     convert::Converter,
-    core::{Error, Session, SpotifyId, SpotifyUri, util::SeqGenerator},
+    core::{Error, Session, SpotifyId, SpotifyUri, audio_key::AudioKey, util::SeqGenerator},
     decoder::{AudioDecoder, AudioPacket, AudioPacketPosition, SymphoniaDecoder},
     local_file::{LocalFileLookup, create_local_file_lookup},
     metadata::audio::{AudioFileFormat, AudioFiles, AudioItem},
@@ -939,6 +939,26 @@ struct PlayerTrackLoader {
     local_file_lookup: Arc<LocalFileLookup>,
 }
 
+// File selection has already established both identities. Opening a stream
+// and obtaining its key can progress independently on the loader runtime.
+async fn prepare_audio<T>(
+    open: impl Future<Output = Result<T, Error>>,
+    request_key: impl Future<Output = Result<AudioKey, Error>>,
+) -> Result<(T, Option<AudioKey>), Error> {
+    // Poll the file first so an immediate open failure sends no packet.
+    // An asynchronous open failure drops our key subscription. A key failure
+    // alone is recoverable because some files are unencrypted.
+    let (file, key) = tokio::try_join!(biased; open, async { Ok(request_key.await) })?;
+    let key = match key {
+        Ok(key) => Some(key),
+        Err(e) => {
+            warn!("Unable to load key, continuing without decryption: {e}");
+            None
+        }
+    };
+    Ok((file, key))
+}
+
 // The unencrypted fallback can fail on perfectly valid ciphertext when
 // the key service is unavailable. Retrying the download cannot fix that.
 fn retry_cached_decode(is_cached: bool, key_available: bool) -> bool {
@@ -1102,9 +1122,13 @@ impl PlayerTrackLoader {
         // This is only a loop to be able to reload the file if an error occurred
         // while opening a cached file.
         loop {
-            let open = AudioFile::open(&self.session, file_id, bytes_per_second).await;
-            let encrypted_file = match open {
-                Ok(encrypted_file) => encrypted_file,
+            let prepared = prepare_audio(
+                AudioFile::open(&self.session, file_id, bytes_per_second),
+                self.session.audio_key().request(track_id, file_id),
+            )
+            .await;
+            let (encrypted_file, key) = match prepared {
+                Ok(prepared) => prepared,
                 Err(e) => {
                     error!("Unable to load encrypted file: {e:?}");
                     return None;
@@ -1122,17 +1146,6 @@ impl PlayerTrackLoader {
                     .send(stream_loader_controller.clone())
                     .ok()?;
             }
-
-            // Not all audio files are encrypted. If we can't get a key, try loading the track
-            // without decryption. If the file was encrypted after all, the decoder will fail
-            // parsing and bail out, so we should be safe from outputting ear-piercing noise.
-            let key = match self.session.audio_key().request(track_id, file_id).await {
-                Ok(key) => Some(key),
-                Err(e) => {
-                    warn!("Unable to load key, continuing without decryption: {e}");
-                    None
-                }
-            };
 
             let key_available = key.is_some();
             let mut decrypted_file = AudioDecrypt::new(key, encrypted_file);
@@ -2748,6 +2761,53 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn key_and_stream_make_progress_together() {
+        let (tx, rx) = oneshot::channel();
+        let key = AudioKey([1; 16]);
+        let open = async { rx.await.map_err(Error::from) };
+        let request = async {
+            tx.send(42).unwrap();
+            Ok(key)
+        };
+        let result =
+            tokio::time::timeout(Duration::from_secs(1), prepare_audio(open, request)).await;
+        assert_eq!(result.unwrap().unwrap(), (42, Some(key)));
+    }
+
+    #[tokio::test]
+    async fn failed_open_drops_the_pending_key_subscription() {
+        let (ready, started) = oneshot::channel();
+        let (reply, waiting) = oneshot::channel();
+        let open = async {
+            started.await.unwrap();
+            Err::<(), _>(Error::unavailable("stream failed"))
+        };
+        let request = async {
+            ready.send(()).unwrap();
+            waiting.await.map_err(Error::from)
+        };
+        let result =
+            tokio::time::timeout(Duration::from_secs(1), prepare_audio(open, request)).await;
+        assert!(result.unwrap().is_err());
+        assert!(reply.is_closed());
+    }
+
+    #[tokio::test]
+    async fn preparation_keeps_the_plaintext_fallback_and_short_circuits_open_errors() {
+        let fallback = prepare_audio(async { Ok(42) }, async {
+            Err(Error::unavailable("no key"))
+        })
+        .await;
+        assert_eq!(fallback.unwrap(), (42, None));
+        let failed = prepare_audio(
+            async { Err::<(), _>(Error::unavailable("no file")) },
+            async { panic!("key request started after open failed") },
+        )
+        .await;
+        assert!(failed.is_err());
+    }
 
     #[tokio::test]
     async fn replacing_a_load_drops_all_in_flight_lookups() {
