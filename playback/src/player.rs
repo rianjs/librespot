@@ -2407,6 +2407,15 @@ impl PlayerInternal {
     }
 
     fn handle_command_seek(&mut self, position_ms: u32) -> PlayerResult {
+        // Serialize the cut with writes. Discarding from the caller after
+        // enqueueing the command could also erase the first post-seek PCM.
+        if matches!(
+            self.state,
+            PlayerState::Playing { .. } | PlayerState::Paused { .. } | PlayerState::Loading { .. }
+        ) {
+            self.sink.discard_pending();
+        }
+
         // When we are still loading, the user may immediately ask to
         // seek to another position yet the decoder won't be ready for
         // that. In this case just restart the loading process but

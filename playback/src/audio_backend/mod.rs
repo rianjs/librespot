@@ -44,7 +44,7 @@ pub trait Sink {
         self.drain_interval()
     }
 
-    /// Drop queued samples on explicit replacement, without closing the device.
+    /// Drop queued samples on explicit replacement or seek without closing the device.
     /// Backends without a discard operation keep their usual load behavior.
     fn discard_pending(&mut self) {}
 
