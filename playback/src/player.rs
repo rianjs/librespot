@@ -1509,10 +1509,23 @@ impl PlayerInternal {
         let waker = std::task::Waker::from(player.clone());
         let mut cx = Context::from_waker(&waker);
         while self.poll(&mut cx).is_pending() {
-            if self.state.is_playing() {
-                // The only pending playback path is a full sink. Time the
-                // wait here so no runtime worker has to wake us every tick.
-                let timeout = self.sink.arm_drain(&waker).max(Duration::from_millis(1));
+            if let PlayerState::Playing {
+                duration_ms,
+                stream_position_ms,
+                ..
+            } = &self.state
+            {
+                // Report remaining decoder input, excluding audio already
+                // at the sink. The sink owns its device buffering policy.
+                let remaining = (*duration_ms != 0).then(|| {
+                    Duration::from_millis(u64::from(
+                        duration_ms.saturating_sub(*stream_position_ms),
+                    ))
+                });
+                let timeout = self
+                    .sink
+                    .arm_drain(&waker, remaining)
+                    .max(Duration::from_millis(1));
                 player.wait(Some(timeout));
             } else {
                 player.wait(None);

@@ -40,7 +40,12 @@ pub trait Sink {
     /// flush staged samples, register this stable waker for one refill
     /// and return a safety timeout. Recheck capacity after registration
     /// so a concurrent drain cannot be missed. Other sinks keep polling.
-    fn arm_drain(&mut self, _waker: &std::task::Waker) -> std::time::Duration {
+    /// The optional remaining duration estimates undecoded input only.
+    fn arm_drain(
+        &mut self,
+        _waker: &std::task::Waker,
+        _remaining: Option<std::time::Duration>,
+    ) -> std::time::Duration {
         self.drain_interval()
     }
 
