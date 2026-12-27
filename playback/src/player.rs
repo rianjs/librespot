@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     thread,
@@ -1438,7 +1438,32 @@ impl PlayerTrackLoader {
 
 // A single pending notification covers all commands and completed loads.
 // Keep the token even when the wake races with the player going to sleep.
-struct PlayerWake(std::sync::mpsc::SyncSender<()>);
+struct PlayerWake {
+    thread: thread::Thread,
+    notified: AtomicBool,
+}
+
+impl PlayerWake {
+    fn current() -> Arc<Self> {
+        Arc::new(Self {
+            thread: thread::current(),
+            notified: AtomicBool::new(false),
+        })
+    }
+
+    fn wait(&self, timeout: Option<Duration>) {
+        // Sink or decoder code may itself park the thread. Keep our own
+        // notification bit so consuming the OS token cannot lose a command.
+        if !self.notified.swap(false, Ordering::Acquire) {
+            match timeout {
+                Some(duration) => thread::park_timeout(duration),
+                None => thread::park(),
+            }
+            // Poll all sources again, including on timeout or spurious wake.
+            self.notified.swap(false, Ordering::Acquire);
+        }
+    }
+}
 
 impl std::task::Wake for PlayerWake {
     fn wake(self: Arc<Self>) {
@@ -1446,23 +1471,27 @@ impl std::task::Wake for PlayerWake {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        let _ = self.0.try_send(());
+        // Also called by audio callbacks. Never send through a channel,
+        // allocate, or take an application lock here.
+        if !self.notified.swap(true, Ordering::Release) {
+            self.thread.unpark();
+        }
     }
 }
 
 impl PlayerInternal {
     fn run(mut self) {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let waker = std::task::Waker::from(Arc::new(PlayerWake(tx)));
+        let player = PlayerWake::current();
+        let waker = std::task::Waker::from(player.clone());
         let mut cx = Context::from_waker(&waker);
         while self.poll(&mut cx).is_pending() {
             if self.state.is_playing() {
                 // The only pending playback path is a full sink. Time the
                 // wait here so no runtime worker has to wake us every tick.
-                let interval = self.sink.drain_interval().max(Duration::from_millis(1));
-                let _ = rx.recv_timeout(interval);
+                let timeout = self.sink.arm_drain(&waker).max(Duration::from_millis(1));
+                player.wait(Some(timeout));
             } else {
-                let _ = rx.recv();
+                player.wait(None);
             }
         }
     }
@@ -2998,23 +3027,44 @@ mod tests {
 
     #[test]
     fn commands_coalesce_and_wake_the_player_even_before_it_waits() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let waker = std::task::Waker::from(Arc::new(PlayerWake(tx)));
+        let player = PlayerWake::current();
+        let waker = std::task::Waker::from(player.clone());
         let mut cx = Context::from_waker(&waker);
         let (send, mut commands) = mpsc::unbounded_channel();
         assert!(commands.poll_recv(&mut cx).is_pending());
         send.send(PlayerCommand::Pause).unwrap();
         waker.wake_by_ref();
-        assert_eq!(rx.try_recv(), Ok(()));
-        assert!(rx.try_recv().is_err());
+        assert!(player.notified.load(Ordering::Acquire));
+        // An unrelated park can consume the thread token before the wait.
+        thread::park_timeout(Duration::from_millis(10));
+        player.wait(Some(Duration::from_millis(10)));
+        assert!(!player.notified.load(Ordering::Acquire));
         assert!(matches!(
             commands.poll_recv(&mut cx),
             Poll::Ready(Some(PlayerCommand::Pause))
         ));
         assert!(commands.poll_recv(&mut cx).is_pending());
         drop(send);
-        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(player.notified.load(Ordering::Acquire));
         assert!(matches!(commands.poll_recv(&mut cx), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn output_can_wake_a_parked_player_without_waiting_for_the_watchdog() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let player = PlayerWake::current();
+            let waker = std::task::Waker::from(player.clone());
+            let start = Instant::now();
+            tx.send(waker).unwrap();
+            player.wait(Some(Duration::from_secs(5)));
+            start.elapsed()
+        });
+        let waker = rx.recv().unwrap();
+        waker.wake_by_ref();
+        assert!(worker.join().unwrap() < Duration::from_secs(3));
+        // Device teardown may deliver a final wake after the player exits.
+        waker.wake_by_ref();
     }
 
     #[test]
