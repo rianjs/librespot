@@ -575,16 +575,6 @@ pub(super) async fn audio_file_fetch(
 ) -> AudioFileResult {
     let (file_data_tx, mut file_data_rx) = mpsc::channel(4);
 
-    {
-        let requested_range = Range::new(initial_request.offset, initial_request.length);
-
-        let mut download_status = shared
-            .download_status
-            .lock()
-            .expect(DOWNLOAD_STATUS_POISON_MSG);
-        download_status.requested.add_range(&requested_range);
-    }
-
     let params = AudioFetchParams::get();
 
     let mut fetch = AudioFileFetch {

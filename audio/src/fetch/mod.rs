@@ -355,6 +355,21 @@ struct AudioFileDownloadStatus {
     downloaded: RangeSet,
 }
 
+impl AudioFileDownloadStatus {
+    fn opening(initial: Range) -> Self {
+        // The HTTP response is already open. Publish the reservation before
+        // handing out the reader, even if the download task hasn't run yet.
+        let mut requested = RangeSet::new();
+        requested.add_range(&initial);
+        Self {
+            requested,
+            downloaded: RangeSet::new(),
+            failures: 0,
+            closed: false,
+        }
+    }
+}
+
 struct AudioFileShared {
     cdn_url: String,
     file_size: usize,
@@ -567,12 +582,7 @@ impl AudioFileStreaming {
             file_size,
             bytes_per_second,
             cond: Condvar::new(),
-            download_status: Mutex::new(AudioFileDownloadStatus {
-                failures: 0,
-                closed: false,
-                requested: RangeSet::new(),
-                downloaded: RangeSet::new(),
-            }),
+            download_status: Mutex::new(AudioFileDownloadStatus::opening(initial)),
             download_streaming: AtomicBool::new(false),
             ping_time_ms: AtomicUsize::new(0),
             read_position: AtomicUsize::new(0),
@@ -809,6 +819,17 @@ mod tests {
                 throughput: AtomicUsize::new(0),
             }),
         }
+    }
+
+    #[test]
+    fn opening_reserves_only_the_advertised_prefix_without_publishing_audio() {
+        let status = AudioFileDownloadStatus::opening(Range::new(0, 4096));
+        assert_eq!(
+            status.requested.contained_length_from_value(144),
+            4096 - 144
+        );
+        assert!(!status.requested.contains(4096));
+        assert!(!status.downloaded.contains(144));
     }
 
     #[test]
