@@ -37,10 +37,10 @@ pub trait Sink {
     }
 
     /// Called on the player thread after a full queue check. A sink can
-    /// register this stable waker for a one-shot refill notification and
-    /// return a safety timeout. Recheck capacity after registration so a
-    /// concurrent drain cannot be missed. Other sinks keep polling.
-    fn arm_drain(&self, _waker: &std::task::Waker) -> std::time::Duration {
+    /// flush staged samples, register this stable waker for one refill
+    /// and return a safety timeout. Recheck capacity after registration
+    /// so a concurrent drain cannot be missed. Other sinks keep polling.
+    fn arm_drain(&mut self, _waker: &std::task::Waker) -> std::time::Duration {
         self.drain_interval()
     }
 
