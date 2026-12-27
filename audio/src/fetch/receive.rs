@@ -258,6 +258,8 @@ struct AudioFileFetch {
     session: Session,
     shared: Arc<AudioFileShared>,
     output: Option<NamedTempFile>,
+    // The decoder reads through a separately reopened file handle.
+    write_position: Option<usize>,
 
     file_data_tx: mpsc::Sender<ReceivedData>,
     complete_tx: Option<oneshot::Sender<NamedTempFile>>,
@@ -493,8 +495,11 @@ impl AudioFileFetch {
                 }
                 match self.output.as_mut() {
                     Some(output) => {
-                        output.seek(SeekFrom::Start(data.offset as u64))?;
+                        if self.write_position != Some(data.offset) {
+                            output.seek(SeekFrom::Start(data.offset as u64))?;
+                        }
                         output.write_all(data.data.as_ref())?;
+                        self.write_position = Some(data.offset + data.data.len());
                     }
                     None => return Err(AudioFileError::Output.into()),
                 }
@@ -587,6 +592,7 @@ pub(super) async fn audio_file_fetch(
         session: session.clone(),
         shared,
         output: Some(output),
+        write_position: None,
 
         file_data_tx,
         complete_tx: Some(complete_tx),
@@ -665,6 +671,38 @@ mod tests {
     use futures_util::stream;
 
     #[tokio::test]
+    async fn sequential_writes_resume_at_the_right_offset_after_a_seek() {
+        use std::io::Read;
+        let file = NamedTempFile::new().unwrap();
+        let reader = super::super::tests::stream(&file, 8);
+        reader.shared.download_status.lock().unwrap().downloaded =
+            crate::range_set::RangeSet::new();
+        let (tx, rx) = oneshot::channel();
+        let mut fetch = AudioFileFetch {
+            queue: DownloadQueue::default(),
+            session: Session::new(Default::default(), None),
+            shared: reader.shared,
+            output: Some(file),
+            write_position: None,
+            file_data_tx: mpsc::channel(1).0,
+            complete_tx: Some(tx),
+            network_response_times: Vec::new(),
+            params: AudioFetchParams::default(),
+        };
+        for (offset, bytes) in [(4, b"ef"), (6, b"gh"), (0, b"ab"), (2, b"cd")] {
+            fetch
+                .handle_file_data(ReceivedData::Data(PartialFileData {
+                    offset,
+                    data: Bytes::from_static(bytes),
+                }))
+                .unwrap();
+        }
+        let mut contents = Vec::new();
+        rx.await.unwrap().read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"abcdefgh");
+    }
+
+    #[tokio::test]
     async fn prefetch_follows_the_reader_then_backfills_without_duplicate_requests() {
         let file = NamedTempFile::new().unwrap();
         let reader = super::super::tests::stream(&file, 8 * 65536);
@@ -685,6 +723,7 @@ mod tests {
             session: Session::new(Default::default(), None),
             shared: reader.shared,
             output: None,
+            write_position: None,
             file_data_tx: mpsc::channel(1).0,
             complete_tx: None,
             network_response_times: Vec::new(),
@@ -724,6 +763,7 @@ mod tests {
             session: Session::new(Default::default(), None),
             shared: reader.shared,
             output: None,
+            write_position: None,
             file_data_tx: mpsc::channel(1).0,
             complete_tx: None,
             network_response_times: Vec::new(),
