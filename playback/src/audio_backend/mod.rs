@@ -51,6 +51,12 @@ pub trait Sink {
     fn start(&mut self) -> SinkResult<()> {
         Ok(())
     }
+    /// Pause playback while retaining queued audio, if supported.
+    /// Existing backends close on pause as before.
+    fn pause(&mut self) -> SinkResult<()> {
+        self.stop()
+    }
+
     fn stop(&mut self) -> SinkResult<()> {
         Ok(())
     }

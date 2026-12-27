@@ -60,6 +60,12 @@ pub enum SinkStatus {
     TemporarilyClosed,
 }
 
+enum SinkStop {
+    Pause,
+    Stop,
+    Reopen,
+}
+
 pub type SinkEventCallback = Box<dyn Fn(SinkStatus) + Send>;
 
 struct PlayerInternal {
@@ -1789,11 +1795,16 @@ impl PlayerInternal {
         }
     }
 
-    fn ensure_sink_stopped(&mut self, temporarily: bool) {
+    fn ensure_sink_stopped(&mut self, reason: SinkStop) {
+        let temporarily = matches!(reason, SinkStop::Reopen);
         match self.sink_status {
             SinkStatus::Running => {
                 trace!("== Stopping sink ==");
-                match self.sink.stop() {
+                let result = match reason {
+                    SinkStop::Pause => self.sink.pause(),
+                    SinkStop::Stop | SinkStop::Reopen => self.sink.stop(),
+                };
+                match result {
                     Ok(()) => {
                         self.sink_status = if temporarily {
                             SinkStatus::TemporarilyClosed
@@ -1843,7 +1854,7 @@ impl PlayerInternal {
             } => {
                 let track_id = track_id.clone();
 
-                self.ensure_sink_stopped(false);
+                self.ensure_sink_stopped(SinkStop::Stop);
                 self.send_event(PlayerEvent::Stopped {
                     track_id,
                     play_request_id,
@@ -1889,7 +1900,7 @@ impl PlayerInternal {
 
     fn handle_pause(&mut self) {
         match self.state {
-            PlayerState::Paused { .. } => self.ensure_sink_stopped(false),
+            PlayerState::Paused { .. } => self.ensure_sink_stopped(SinkStop::Pause),
             PlayerState::Playing {
                 ref track_id,
                 play_request_id,
@@ -1900,7 +1911,7 @@ impl PlayerInternal {
 
                 self.state.playing_to_paused();
 
-                self.ensure_sink_stopped(false);
+                self.ensure_sink_stopped(SinkStop::Pause);
                 self.send_event(PlayerEvent::Paused {
                     track_id,
                     play_request_id,
@@ -2103,7 +2114,7 @@ impl PlayerInternal {
                 is_explicit: loaded_track.is_explicit,
             };
         } else {
-            self.ensure_sink_stopped(false);
+            self.ensure_sink_stopped(SinkStop::Stop);
 
             self.state = PlayerState::Paused {
                 track_id: track_id.clone(),
@@ -2141,7 +2152,11 @@ impl PlayerInternal {
         self.send_event(PlayerEvent::PlayRequestIdChanged { play_request_id });
 
         if !self.config.gapless {
-            self.ensure_sink_stopped(play);
+            self.ensure_sink_stopped(if play {
+                SinkStop::Reopen
+            } else {
+                SinkStop::Stop
+            });
         }
 
         if matches!(self.state, PlayerState::Invalid) {
