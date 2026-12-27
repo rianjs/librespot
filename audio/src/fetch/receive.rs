@@ -65,6 +65,11 @@ async fn receive_body(
     // Forward the first frame immediately, then batch small network fragments.
     // Keep the final batch until clean EOF so a failed response cannot seal the cache.
     let mut pending = BytesMut::new();
+    // While the decoder has little runway, a slow response can take
+    // longer than the entire PCM queue to fill a 64 KiB batch. Publish
+    // available bytes on arrival, without scheduling a timer per request.
+    const OPENING: usize = 192 * 1024;
+    let mut last_publish = Instant::now();
     while let Some(frame) = frames.next().await {
         let mut frame = frame?;
         if frame.len() > length - *published - pending.len() {
@@ -85,7 +90,13 @@ async fn receive_body(
                 chunk
             } else {
                 pending.extend_from_slice(&chunk);
-                if pending.len() < target || *published + pending.len() == length {
+                if *published + pending.len() == length {
+                    continue;
+                }
+                if pending.len() < target
+                    && (*published >= OPENING
+                        || last_publish.elapsed() < Duration::from_millis(100))
+                {
                     continue;
                 }
                 pending.split().freeze()
@@ -95,6 +106,9 @@ async fn receive_body(
             tx.send(ReceivedData::Data(PartialFileData { offset, data }))
                 .await?;
             *published += size;
+            if *published < OPENING {
+                last_publish = Instant::now();
+            }
         }
     }
     if *published + pending.len() != length {
@@ -788,6 +802,34 @@ mod tests {
         queue.priority = Some(101);
         assert_eq!(queue.next(64).unwrap().length, 400);
         assert!(queue.next(64).is_none());
+    }
+
+    #[tokio::test]
+    async fn slow_opening_publishes_partial_batches_but_not_the_final_byte_before_eof() {
+        let frames = stream::iter([1, 2, 3, 4]).then(|byte| async move {
+            if matches!(byte, 2 | 3) {
+                tokio::time::sleep(Duration::from_millis(110)).await;
+            }
+            Ok(Bytes::from(vec![byte]))
+        });
+        let (tx, mut rx) = mpsc::channel(3);
+        let mut published = 0;
+        // The fourth byte invalidates the response. The third must still
+        // be withheld even though it arrived after another long gap.
+        assert!(
+            receive_body(Box::pin(frames), &tx, 0, 3, &mut published)
+                .await
+                .is_err()
+        );
+        assert_eq!(published, 2);
+        for offset in 0..2 {
+            let ReceivedData::Data(part) = rx.try_recv().unwrap() else {
+                panic!("missing data")
+            };
+            assert_eq!(part.offset, offset);
+            assert_eq!(part.data.len(), 1);
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
