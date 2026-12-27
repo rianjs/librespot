@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use librespot_core::{Error, http_client::HttpClient, session::Session};
 
-use crate::range_set::{Range, RangeSet};
+use crate::range_set::Range;
 
 use super::{
     AudioFetchParams, AudioFileError, AudioFileResult, AudioFileShared, StreamLoaderCommand,
@@ -348,8 +348,7 @@ impl AudioFileFetch {
             return Ok(());
         }
         length = length.min(self.shared.file_size - offset);
-        let mut ranges_to_request = RangeSet::new();
-        ranges_to_request.add_range(&Range::new(offset, length));
+        let window = Range::new(offset, length);
 
         let mut download_status = self
             .shared
@@ -365,51 +364,35 @@ impl AudioFileFetch {
                 self.queue.priority = Some(offset + ready);
             }
         }
-        ranges_to_request.subtract_range_set(&download_status.requested);
-
-        for range in ranges_to_request.iter() {
-            download_status.requested.add_range(range);
-            self.queue.pending.push_back(*range);
+        // Every byte in the window was either requested already or is now
+        // queued. Reserve it once, after borrowing the set to find holes.
+        let pending = &mut self.queue.pending;
+        let before = pending.len();
+        pending.extend(download_status.requested.gaps(window));
+        if pending.len() != before {
+            download_status.requested.add_range(&window);
         }
-
         Ok(())
     }
 
     fn pre_fetch_more_data(&mut self, bytes: usize) -> AudioFileResult {
-        // determine what is still missing
-        let mut missing_data = RangeSet::new();
-        missing_data.add_range(&Range::new(0, self.shared.file_size));
-        {
-            let download_status = self
+        let next = {
+            let status = self
                 .shared
                 .download_status
                 .lock()
                 .expect(DOWNLOAD_STATUS_POISON_MSG);
-            missing_data.subtract_range_set(&download_status.requested);
+            let size = self.shared.file_size;
+            let pos = self.shared.read_position().min(size);
+            // Prefer the next gap at or after the reader. Wrap only after
+            // everything from there to EOF has been requested.
+            let mut tail = status.requested.gaps(Range::new(pos, size - pos));
+            tail.next()
+                .or_else(|| status.requested.gaps(Range::new(0, pos)).next())
+        };
+        if let Some(range) = next {
+            self.download_range(range.start, min(range.length, bytes), 0)?;
         }
-
-        // download data from after the current read position first
-        let mut tail_end = RangeSet::new();
-        let read_position = self.shared.read_position();
-        tail_end.add_range(&Range::new(
-            read_position,
-            self.shared.file_size.saturating_sub(read_position),
-        ));
-        let tail_end = tail_end.intersection(&missing_data);
-
-        if !tail_end.is_empty() {
-            let range = tail_end.get_range(0);
-            let offset = range.start;
-            let length = min(range.length, bytes);
-            self.download_range(offset, length, 0)?;
-        } else if !missing_data.is_empty() {
-            // ok, the tail is downloaded, download something fom the beginning.
-            let range = missing_data.get_range(0);
-            let offset = range.start;
-            let length = min(range.length, bytes);
-            self.download_range(offset, length, 0)?;
-        }
-
         Ok(())
     }
 
@@ -680,6 +663,45 @@ pub(super) async fn audio_file_fetch(
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    #[tokio::test]
+    async fn prefetch_follows_the_reader_then_backfills_without_duplicate_requests() {
+        let file = NamedTempFile::new().unwrap();
+        let reader = super::super::tests::stream(&file, 8 * 65536);
+        {
+            let mut status = reader.shared.download_status.lock().unwrap();
+            status.downloaded = crate::range_set::RangeSet::new();
+            status.requested.subtract_range(&Range::new(0, 65536));
+            status
+                .requested
+                .subtract_range(&Range::new(3 * 65536, 65536));
+            status
+                .requested
+                .subtract_range(&Range::new(5 * 65536, 65536));
+        }
+        reader.shared.set_read_position(2 * 65536);
+        let mut fetch = AudioFileFetch {
+            queue: DownloadQueue::default(),
+            session: Session::new(Default::default(), None),
+            shared: reader.shared,
+            output: None,
+            file_data_tx: mpsc::channel(1).0,
+            complete_tx: None,
+            network_response_times: Vec::new(),
+            params: AudioFetchParams::default(),
+        };
+        fetch.pre_fetch_more_data(65536).unwrap();
+        fetch.download_range(2 * 65536, 5 * 65536, 0).unwrap();
+        fetch.pre_fetch_more_data(65536).unwrap();
+        fetch.pre_fetch_more_data(65536).unwrap();
+        let ranges: Vec<_> = fetch
+            .queue
+            .pending
+            .iter()
+            .map(|r| (r.start, r.length))
+            .collect();
+        assert_eq!(ranges, [(3 * 65536, 65536), (5 * 65536, 65536), (0, 65536)]);
+    }
 
     #[tokio::test]
     async fn resume_promotes_the_gap_after_a_cached_prefix() {

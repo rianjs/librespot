@@ -1,7 +1,6 @@
 use std::{
     cmp::{max, min},
     fmt,
-    slice::Iter,
 };
 
 #[derive(Copy, Clone, Debug)]
@@ -48,20 +47,26 @@ impl RangeSet {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
-    }
-
     pub fn len(&self) -> usize {
         self.ranges.iter().map(|r| r.length).sum()
     }
 
-    pub fn get_range(&self, index: usize) -> Range {
-        self.ranges[index]
-    }
-
-    pub fn iter(&self) -> Iter<'_, Range> {
-        self.ranges.iter()
+    /// Yield holes in a bounded window in ascending order. The sentinel
+    /// at the end emits a trailing hole even when the set is empty.
+    pub fn gaps(&self, window: Range) -> impl Iterator<Item = Range> + '_ {
+        let end = window.end();
+        let mut cursor = window.start;
+        let first = self.ranges.partition_point(|r| r.end() <= cursor);
+        self.ranges[first..]
+            .iter()
+            .copied()
+            .take_while(move |r| r.start < end)
+            .chain(std::iter::once(Range::new(end, 0)))
+            .filter_map(move |r| {
+                let start = cursor;
+                cursor = r.end();
+                (start < r.start).then(|| Range::new(start, r.start - start))
+            })
     }
 
     pub fn contains(&self, value: usize) -> bool {
@@ -193,45 +198,32 @@ impl RangeSet {
             }
         }
     }
+}
 
-    pub fn subtract_range_set(&mut self, other: &RangeSet) {
-        for range in other.ranges.iter() {
-            self.subtract_range(range);
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub fn intersection(&self, other: &RangeSet) -> RangeSet {
-        let mut result = RangeSet::new();
-
-        let mut self_index: usize = 0;
-        let mut other_index: usize = 0;
-
-        while self_index < self.ranges.len() && other_index < other.ranges.len() {
-            if self.ranges[self_index].end() <= other.ranges[other_index].start {
-                // skip the interval
-                self_index += 1;
-            } else if other.ranges[other_index].end() <= self.ranges[self_index].start {
-                // skip the interval
-                other_index += 1;
-            } else {
-                // the two intervals overlap. Add the union and advance the index of the one that ends first.
-                let new_start = max(
-                    self.ranges[self_index].start,
-                    other.ranges[other_index].start,
-                );
-                let new_end = min(
-                    self.ranges[self_index].end(),
-                    other.ranges[other_index].end(),
-                );
-                result.add_range(&Range::new(new_start, new_end - new_start));
-                if self.ranges[self_index].end() <= other.ranges[other_index].end() {
-                    self_index += 1;
-                } else {
-                    other_index += 1;
+    #[test]
+    fn gaps_cover_only_missing_bytes_in_every_window() {
+        for mask in 0..256 {
+            let mut set = RangeSet::new();
+            for i in 0..8 {
+                if mask & (1 << i) != 0 {
+                    set.add_range(&Range::new(i, 1));
+                }
+            }
+            for start in 0..=8 {
+                for end in start..=8 {
+                    let mut gaps = set
+                        .gaps(Range::new(start, end - start))
+                        .flat_map(|r| r.start..r.end());
+                    assert!(
+                        gaps.by_ref()
+                            .eq((start..end).filter(|i| mask & (1 << i) == 0))
+                    );
                 }
             }
         }
-
-        result
     }
 }
