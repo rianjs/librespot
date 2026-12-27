@@ -75,7 +75,6 @@ struct PlayerInternal {
     // Keep empty output storage and at most one reusable Vorbis decoder
     // across switches. Each new stream gets a fresh reader.
     packet_buffer: Vec<f64>,
-    drain_timer: Option<Pin<Box<tokio::time::Sleep>>>,
     sink_status: SinkStatus,
     sink_event_callback: Option<SinkEventCallback>,
     volume_getter: Box<dyn VolumeGetter + Send>,
@@ -493,7 +492,6 @@ impl Player {
                 preload: PlayerPreload::None,
                 sink: sink_builder(),
                 packet_buffer: Vec::new(),
-                drain_timer: None,
                 sink_status: SinkStatus::Closed,
                 sink_event_callback: None,
                 volume_getter,
@@ -513,10 +511,11 @@ impl Player {
                 local_file_lookup: Arc::new(local_file_lookup),
             };
 
-            // While PlayerInternal is written as a future, it still contains blocking code.
-            // It must be run by using block_on() in a dedicated thread.
+            // Blocking seeks and writes stay on this dedicated thread. The
+            // runtime still drives I/O and the bounded preparation workers.
             let runtime = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
-            runtime.block_on(internal);
+            let _entered = runtime.enter();
+            internal.run();
 
             debug!("PlayerInternal thread [{player_id}] finished.");
         });
@@ -1437,26 +1436,38 @@ impl PlayerTrackLoader {
     }
 }
 
-// Keep a single timer per player. Incoming commands must not postpone the
-// next capacity check by restarting the interval on every wake.
-fn poll_drain_timer(
-    timer: &mut Option<Pin<Box<tokio::time::Sleep>>>,
-    cx: &mut Context<'_>,
-    interval: Duration,
-) -> Poll<()> {
-    let interval = interval.max(Duration::from_millis(1));
-    let timer = timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(interval)));
-    std::task::ready!(timer.as_mut().poll(cx));
-    timer.as_mut().reset(tokio::time::Instant::now() + interval);
-    Poll::Ready(())
+// A single pending notification covers all commands and completed loads.
+// Keep the token even when the wake races with the player going to sleep.
+struct PlayerWake(std::sync::mpsc::SyncSender<()>);
+
+impl std::task::Wake for PlayerWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let _ = self.0.try_send(());
+    }
 }
 
-impl Future for PlayerInternal {
-    type Output = ();
+impl PlayerInternal {
+    fn run(mut self) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let waker = std::task::Waker::from(Arc::new(PlayerWake(tx)));
+        let mut cx = Context::from_waker(&waker);
+        while self.poll(&mut cx).is_pending() {
+            if self.state.is_playing() {
+                // The only pending playback path is a full sink. Time the
+                // wait here so no runtime worker has to wake us every tick.
+                let interval = self.sink.drain_interval().max(Duration::from_millis(1));
+                let _ = rx.recv_timeout(interval);
+            } else {
+                let _ = rx.recv();
+            }
+        }
+    }
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        // While this is written as a future, it still contains blocking code.
-        // It must be run on its own thread.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let passthrough = self.config.passthrough;
 
         loop {
@@ -1556,17 +1567,13 @@ impl Future for PlayerInternal {
             }
 
             // A full sink only blocks decoding. A pending command receiver
-            // wakes this task immediately, independently of the drain timer.
+            // wakes this task immediately, independently of the drain timeout.
             if self.state.is_playing() && self.sink.is_full() {
                 if !all_futures_completed_or_not_ready {
                     // poll_recv returned a command. Poll again to register a waker.
                     continue;
                 }
-                let interval = self.sink.drain_interval();
-                if poll_drain_timer(&mut self.drain_timer, cx, interval).is_pending() {
-                    return Poll::Pending;
-                }
-                continue;
+                return Poll::Pending;
             }
 
             if self.state.is_playing() {
@@ -2990,39 +2997,24 @@ mod tests {
     }
 
     #[test]
-    fn full_sink_can_wake_for_commands_and_reuse_its_drain_timer() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let mut timer = None;
-            struct CountWake(AtomicUsize);
-            impl std::task::Wake for CountWake {
-                fn wake(self: Arc<Self>) {
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            let wakes = Arc::new(CountWake(AtomicUsize::new(0)));
-            let waker = std::task::Waker::from(wakes.clone());
-            let mut cx = Context::from_waker(&waker);
-            assert!(rx.poll_recv(&mut cx).is_pending());
-            let interval = Duration::from_millis(50);
-            let start = tokio::time::Instant::now();
-            assert!(poll_drain_timer(&mut timer, &mut cx, interval).is_pending());
-            let deadline = timer.as_ref().unwrap().deadline();
-            assert!(deadline >= start + interval);
-            tx.send(PlayerCommand::Pause).unwrap();
-            assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-            assert!(matches!(
-                rx.poll_recv(&mut cx),
-                Poll::Ready(Some(PlayerCommand::Pause))
-            ));
-            assert_eq!(timer.as_ref().unwrap().deadline(), deadline);
-            std::future::poll_fn(|cx| poll_drain_timer(&mut timer, cx, interval)).await;
-            assert!(timer.unwrap().deadline() > deadline);
-        });
+    fn commands_coalesce_and_wake_the_player_even_before_it_waits() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let waker = std::task::Waker::from(Arc::new(PlayerWake(tx)));
+        let mut cx = Context::from_waker(&waker);
+        let (send, mut commands) = mpsc::unbounded_channel();
+        assert!(commands.poll_recv(&mut cx).is_pending());
+        send.send(PlayerCommand::Pause).unwrap();
+        waker.wake_by_ref();
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(
+            commands.poll_recv(&mut cx),
+            Poll::Ready(Some(PlayerCommand::Pause))
+        ));
+        assert!(commands.poll_recv(&mut cx).is_pending());
+        drop(send);
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(matches!(commands.poll_recv(&mut cx), Poll::Ready(None)));
     }
 
     #[test]
