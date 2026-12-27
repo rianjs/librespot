@@ -1485,6 +1485,24 @@ impl std::task::Wake for PlayerWake {
     }
 }
 
+// Look ahead by one command only on pause. Never wait for a possible
+// resume. The caller handles the saved command on the next iteration.
+fn poll_command(
+    commands: &mut mpsc::UnboundedReceiver<PlayerCommand>,
+    next: &mut Option<PlayerCommand>,
+    cx: &mut Context<'_>,
+) -> Poll<Option<PlayerCommand>> {
+    let command = next
+        .take()
+        .map_or_else(|| commands.poll_recv(cx), |cmd| Poll::Ready(Some(cmd)));
+    if matches!(command, Poll::Ready(Some(PlayerCommand::Pause))) {
+        if let Poll::Ready(candidate) = commands.poll_recv(cx) {
+            *next = candidate;
+        }
+    }
+    command
+}
+
 impl PlayerInternal {
     fn run(mut self) {
         let player = PlayerWake::current();
@@ -1504,12 +1522,13 @@ impl PlayerInternal {
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let passthrough = self.config.passthrough;
+        let mut next = None;
 
         loop {
             let mut all_futures_completed_or_not_ready = true;
 
             // process commands that were sent to us
-            let cmd = match self.commands.poll_recv(cx) {
+            let cmd = match poll_command(&mut self.commands, &mut next, cx) {
                 Poll::Ready(None) => return Poll::Ready(()), // client has disconnected - shut down.
                 Poll::Ready(Some(cmd)) => {
                     all_futures_completed_or_not_ready = false;
@@ -1519,7 +1538,15 @@ impl PlayerInternal {
             };
 
             if let Some(cmd) = cmd {
-                if let Err(e) = self.handle_command(cmd) {
+                // Keep both transport events, but avoid cycling a running
+                // device if the very next command already resumes playback.
+                if matches!(
+                    (&cmd, &next),
+                    (PlayerCommand::Pause, Some(PlayerCommand::Play))
+                ) && self.state.is_playing()
+                {
+                    self.handle_pause(true);
+                } else if let Err(e) = self.handle_command(cmd) {
                     error!("Error handling command: {e}");
                 }
             }
@@ -1789,7 +1816,7 @@ impl PlayerInternal {
                 Ok(()) => self.sink_status = SinkStatus::Running,
                 Err(e) => {
                     error!("{e}");
-                    self.handle_pause();
+                    self.handle_pause(false);
                 }
             }
         }
@@ -1898,7 +1925,7 @@ impl PlayerInternal {
         }
     }
 
-    fn handle_pause(&mut self) {
+    fn handle_pause(&mut self, resume_queued: bool) {
         match self.state {
             PlayerState::Paused { .. } => self.ensure_sink_stopped(SinkStop::Pause),
             PlayerState::Playing {
@@ -1911,7 +1938,9 @@ impl PlayerInternal {
 
                 self.state.playing_to_paused();
 
-                self.ensure_sink_stopped(SinkStop::Pause);
+                if !resume_queued {
+                    self.ensure_sink_stopped(SinkStop::Pause);
+                }
                 self.send_event(PlayerEvent::Paused {
                     track_id,
                     play_request_id,
@@ -2037,7 +2066,7 @@ impl PlayerInternal {
                         Ok(None) => (),
                         Err(e) => {
                             error!("{e}");
-                            self.handle_pause();
+                            self.handle_pause(false);
                         }
                     }
                 } else if let AudioPacket::Samples(samples) = packet {
@@ -2502,7 +2531,7 @@ impl PlayerInternal {
 
             PlayerCommand::Play => self.handle_play(),
 
-            PlayerCommand::Pause => self.handle_pause(),
+            PlayerCommand::Pause => self.handle_pause(false),
 
             PlayerCommand::Stop => self.handle_player_stop(),
 
@@ -3047,6 +3076,42 @@ mod tests {
         assert!(tx.send(StreamLoaderController::from_local_file(16)).is_ok());
         pending.handoff();
         assert!(pending.0.is_none());
+    }
+
+    #[test]
+    fn pause_looks_ahead_without_skipping_intervening_commands() {
+        use PlayerCommand::*;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut next = None;
+        for cmd in [Pause, Seek(42), Play, Pause, Play, Pause, Stop, Pause] {
+            tx.send(cmd).unwrap();
+        }
+        for (expected, resume) in [
+            (Pause, false),
+            (Seek(42), false),
+            (Play, false),
+            (Pause, true),
+            (Play, false),
+            (Pause, false),
+            (Stop, false),
+            (Pause, false),
+        ] {
+            let Poll::Ready(Some(command)) = poll_command(&mut rx, &mut next, &mut cx) else {
+                panic!("missing command");
+            };
+            assert_eq!(
+                std::mem::discriminant(&command),
+                std::mem::discriminant(&expected)
+            );
+            assert_eq!(matches!(next, Some(Play)), resume);
+        }
+        assert!(poll_command(&mut rx, &mut next, &mut cx).is_pending());
+        drop(tx);
+        assert!(matches!(
+            poll_command(&mut rx, &mut next, &mut cx),
+            Poll::Ready(None)
+        ));
     }
 
     #[test]
