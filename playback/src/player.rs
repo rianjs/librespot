@@ -186,6 +186,7 @@ enum PlayerCommand {
     Play,
     Pause,
     Stop,
+    StopReplacing,
     Seek(u32),
     Scrub(u32, Arc<Scrub>),
     SetSession(Session),
@@ -627,6 +628,7 @@ impl Player {
                 || matches!(
                     cmd,
                     PlayerCommand::Stop
+                        | PlayerCommand::StopReplacing
                         | PlayerCommand::Load {
                             replace_buffer: true,
                             ..
@@ -682,6 +684,12 @@ impl Player {
 
     pub fn stop(&self) {
         self.command(PlayerCommand::Stop)
+    }
+
+    /// Cut queued audio for an explicit stop or manual provider switch.
+    /// Use stop() after natural completion to drain the final samples.
+    pub fn stop_replacing(&self) {
+        self.command(PlayerCommand::StopReplacing)
     }
 
     pub fn seek(&self, position_ms: u32) {
@@ -2709,6 +2717,11 @@ impl PlayerInternal {
             PlayerCommand::Pause => self.handle_pause(false),
 
             PlayerCommand::Stop => self.handle_player_stop(),
+            PlayerCommand::StopReplacing => {
+                self.sink.discard_pending();
+                self.ensure_sink_stopped(SinkStop::Pause);
+                self.handle_player_stop();
+            }
 
             PlayerCommand::SetSession(session) => self.session = session,
 
@@ -2873,6 +2886,7 @@ impl fmt::Debug for PlayerCommand {
             PlayerCommand::Play => f.debug_tuple("Play").finish(),
             PlayerCommand::Pause => f.debug_tuple("Pause").finish(),
             PlayerCommand::Stop => f.debug_tuple("Stop").finish(),
+            PlayerCommand::StopReplacing => f.debug_tuple("StopReplacing").finish(),
             PlayerCommand::Scrub(position, _) => f.debug_tuple("Scrub").field(&position).finish(),
             PlayerCommand::Seek(position) => f.debug_tuple("Seek").field(&position).finish(),
             PlayerCommand::SetSession(_) => f.debug_tuple("SetSession").finish(),
