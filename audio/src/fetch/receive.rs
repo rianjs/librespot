@@ -506,7 +506,12 @@ impl AudioFileFetch {
                 }
             }
             ReceivedData::Data(data) => {
-                if let Some(active) = self.queue.active.as_mut() {
+                if let Some(active) = self
+                    .queue
+                    .active
+                    .as_mut()
+                    .filter(|r| r.start == data.offset)
+                {
                     active.start += data.data.len();
                     active.length -= data.data.len();
                 }
@@ -608,7 +613,20 @@ pub(super) async fn audio_file_fetch(
         params: params.clone(),
     };
 
-    fetch.start(initial_request);
+    // The decoder often asks for the last Ogg page before the opening
+    // response has finished. Keep that one bounded prefix alive alongside
+    // the demand slot, instead of cancelling and re-requesting its suffix.
+    // Both tasks use the same bounded writer and close with the reader.
+    let (_opening, rx) = oneshot::channel();
+    let writer = fetch.file_data_tx.clone();
+    let shared = fetch.shared.clone();
+    session.spawn(async move {
+        tokio::select! {
+            biased;
+            _ = writer.closed() => (),
+            _ = download(shared, &writer, initial_request, rx) => (),
+        }
+    });
     loop {
         let mut allow_prefetch = true;
         tokio::select! {
@@ -696,13 +714,18 @@ mod tests {
             network_response_times: Vec::new(),
             params: AudioFetchParams::default(),
         };
-        for (offset, bytes) in [(4, b"ef"), (6, b"gh"), (0, b"ab"), (2, b"cd")] {
+        // Interleave opening bytes with the active tail probe. Only
+        // that probe advances the cancellation/requeue cursor.
+        fetch.queue.active = Some(Range::new(4, 4));
+        for (offset, bytes, next) in [(4, b"ef", 6), (0, b"ab", 6), (2, b"cd", 6), (6, b"gh", 8)] {
             fetch
                 .handle_file_data(ReceivedData::Data(PartialFileData {
                     offset,
                     data: Bytes::from_static(bytes),
                 }))
                 .unwrap();
+            let active = fetch.queue.active.unwrap();
+            assert_eq!((active.start, active.end()), (next, 8));
         }
         let mut contents = Vec::new();
         rx.await.unwrap().read_to_end(&mut contents).unwrap();
