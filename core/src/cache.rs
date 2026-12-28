@@ -2,13 +2,14 @@ use std::{
     cmp::Reverse,
     collections::HashMap,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::SystemTime,
 };
 
 use priority_queue::PriorityQueue;
+use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use crate::{Error, FileId, authentication::Credentials, error::ErrorKind};
@@ -411,22 +412,45 @@ impl Cache {
         }
     }
 
-    pub fn save_file<F: Read>(&self, file: FileId, contents: &mut F) -> Result<PathBuf, Error> {
-        if let Some(path) = self.file_path(file) {
-            if let Some(parent) = path.parent() {
-                if let Ok(size) = fs::create_dir_all(parent)
-                    .and_then(|_| File::create(&path))
-                    .and_then(|mut file| io::copy(contents, &mut file))
-                {
-                    if let Some(limiter) = self.size_limiter.as_deref() {
-                        limiter.add(&path, size);
-                        limiter.prune()?;
-                    }
-                    return Ok(path);
-                }
+    fn destination(&self, file: FileId) -> Result<PathBuf, Error> {
+        let path = self.file_path(file).ok_or(CacheError::Path)?;
+        fs::create_dir_all(path.parent().ok_or(CacheError::Path)?)?;
+        Ok(path)
+    }
+
+    fn published(&self, path: PathBuf, size: u64) -> Result<PathBuf, Error> {
+        if let Some(limiter) = self.size_limiter.as_deref() {
+            limiter.add(&path, size);
+            limiter.prune()?;
+        }
+        Ok(path)
+    }
+
+    /// Publish an entire completed download without copying it on the same volume.
+    pub fn save_download(&self, file: FileId, download: NamedTempFile) -> Result<PathBuf, Error> {
+        let path = self.destination(file)?;
+        let size = download.as_file().metadata()?.len();
+        match download.persist(&path) {
+            Ok(_) => self.published(path, size),
+            Err(mut err) => {
+                // Cross-device moves and some open-file sharing modes prevent renaming.
+                debug!(
+                    "Cannot move download into cache, staging a copy: {}",
+                    err.error
+                );
+                err.file.rewind()?;
+                self.save_file(file, &mut err.file)
             }
         }
-        Err(CacheError::Path.into())
+    }
+
+    /// Stage beside the destination so readers never see a partial copy.
+    pub fn save_file<F: Read>(&self, file: FileId, contents: &mut F) -> Result<PathBuf, Error> {
+        let path = self.destination(file)?;
+        let mut staged = NamedTempFile::new_in(path.parent().ok_or(CacheError::Path)?)?;
+        let size = io::copy(contents, &mut staged)?;
+        staged.persist(&path).map_err(|e| e.error)?;
+        self.published(path, size)
     }
 
     pub fn remove_file(&self, file: FileId) -> Result<(), Error> {
@@ -445,6 +469,47 @@ impl Cache {
 mod test {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn completed_download_replaces_only_after_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(None, None, Some(dir.path()), Some(6)).unwrap();
+        let id = FileId([1; 20]);
+        let path = cache.save_file(id, &mut &b"old"[..]).unwrap();
+        let mut old = cache.file(id).unwrap();
+        let mut tmp = NamedTempFile::new_in(dir.path()).unwrap();
+        tmp.write_all(b"new!").unwrap();
+        let mut reader = tmp.reopen().unwrap();
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&tmp.as_file().metadata().unwrap());
+        cache.save_download(id, tmp).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            inode,
+            std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap())
+        );
+        assert_eq!(io::read_to_string(&mut reader).unwrap(), "new!");
+        assert_eq!(io::read_to_string(&mut old).unwrap(), "old");
+        assert_eq!(fs::read(&path).unwrap(), b"new!");
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("interrupted"))
+            }
+        }
+        let failing = Failed;
+        assert!(
+            cache
+                .save_file(id, &mut (&b"x"[..]).chain(failing))
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"new!");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        cache.save_file(FileId([2; 20]), &mut &b"ok"[..]).unwrap();
+        assert!(path.exists());
+        let limiter = cache.size_limiter.as_ref().unwrap().limiter.lock().unwrap();
+        assert_eq!(limiter.in_use, 6);
+    }
 
     fn ordered_time(v: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(v)

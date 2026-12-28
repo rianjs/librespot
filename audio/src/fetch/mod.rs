@@ -497,20 +497,22 @@ impl AudioFile {
         let streaming =
             AudioFileStreaming::open(session.clone(), file_id, complete_tx, bytes_per_second);
 
-        let session_ = session.clone();
-        session.spawn(complete_rx.map_ok(move |mut file| {
-            debug!("Downloading file {file_id} complete");
-
-            if let Some(cache) = session_.cache() {
-                if let Some(cache_id) = cache.file_path(file_id) {
-                    if let Err(e) = cache.save_file(file_id, &mut file) {
-                        error!("Error caching file {file_id} to {cache_id:?}: {e}");
-                    } else {
-                        debug!("File {file_id} cached to {cache_id:?}");
+        if let Some(cache) = session.cache().cloned() {
+            session.spawn(complete_rx.map_ok(move |file| {
+                // Even the fallback copy and eviction must not block a runtime worker.
+                tokio::task::spawn_blocking(move || {
+                    if cache.file_path(file_id).is_some() {
+                        match cache.save_download(file_id, file) {
+                            Ok(path) => debug!("File {file_id} cached to {path:?}"),
+                            Err(e) => error!("Error caching file {file_id}: {e}"),
+                        }
                     }
-                }
-            }
-        }));
+                });
+            }));
+        } else {
+            // The fetcher expects a live receiver even when caching is disabled.
+            session.spawn(complete_rx);
+        }
 
         Ok(AudioFile::Streaming(streaming.await?))
     }
@@ -1148,5 +1150,35 @@ mod tests {
         reader.read_exact(&mut buf)?;
         assert_eq!(&buf, b"abc");
         Ok(())
+    }
+}
+
+#[test]
+#[ignore = "isolated completed download benchmark"]
+fn measure_cache_publish() {
+    use librespot_core::cache::Cache;
+    use std::io::Write;
+    use std::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    let cache = Cache::new(None, None, Some(&root), Some(64 << 20)).unwrap();
+    for mib in [1, 8, 32] {
+        let bytes = vec![0x53; mib << 20];
+        let mut times = vec![];
+        for i in 0..13 {
+            let mut tmp = NamedTempFile::new_in(dir.path()).unwrap();
+            tmp.write_all(&bytes).unwrap();
+            tmp.rewind().unwrap();
+            let reader = tmp.reopen().unwrap();
+            let id = FileId([i; 20]);
+            let now = Instant::now();
+            let path = cache.save_download(id, tmp).unwrap();
+            times.push(now.elapsed().as_micros());
+            assert_eq!(reader.metadata().unwrap().len(), bytes.len() as u64);
+            assert_eq!(fs::read(path).unwrap(), bytes);
+            cache.remove_file(id).unwrap();
+        }
+        times.sort_unstable();
+        eprintln!("publish {mib} median_us={} max_us={}", times[6], times[12]);
     }
 }
