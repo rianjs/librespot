@@ -593,6 +593,7 @@ impl Player {
     fn command(&self, cmd: PlayerCommand) {
         if let Some(commands) = self.commands.as_ref() {
             let mut previous = self.last_seek.lock().unwrap();
+            let hint = matches!(cmd, PlayerCommand::Preload { .. });
             let next = match &cmd {
                 PlayerCommand::Scrub(_, seek) => Some(seek.clone()),
                 _ => None,
@@ -614,7 +615,11 @@ impl Player {
                     seek.cancel();
                 }
             }
-            *previous = next;
+            // A predictive hint changes no transport state. A subsequent
+            // click can still interrupt the seek that precedes the hint.
+            if !hint {
+                *previous = next;
+            }
         }
     }
 
@@ -659,7 +664,8 @@ impl Player {
     }
 
     /// Seek for an interactive scrubber. A newer consecutive scrub or an
-    /// explicit track replacement can supersede a pending position.
+    /// explicit track replacement can supersede a pending position, even
+    /// across predictive preload hints.
     pub fn seek_latest(&self, position_ms: u32) {
         self.command(PlayerCommand::Scrub(position_ms, Arc::default()));
     }
@@ -1628,7 +1634,10 @@ impl PlayerInternal {
             };
 
             if let Some(cmd) = cmd {
-                let scrub = matches!(cmd, PlayerCommand::Scrub(..));
+                let repoll = matches!(
+                    cmd,
+                    PlayerCommand::Scrub(..) | PlayerCommand::Preload { .. }
+                );
                 // Keep both transport events, but avoid cycling a running
                 // device if the very next command already resumes playback.
                 if matches!(
@@ -1641,7 +1650,7 @@ impl PlayerInternal {
                     error!("Error handling command: {e}");
                 }
                 // Re-poll commands before decoding an intermediate packet.
-                if scrub {
+                if repoll {
                     continue;
                 }
             }
@@ -3277,7 +3286,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_seeks_only_supersede_adjacent_positions() {
+    fn interactive_seeks_cross_hints_but_respect_transport_barriers() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let player = Player {
             last_seek: Default::default(),
@@ -3291,6 +3300,7 @@ mod tests {
         player.seek_latest(3);
         player.load(uri.clone(), true, 0);
         player.seek_latest(4);
+        player.preload(uri.clone());
         player.load_replacing(uri, true, 0);
         let mut positions = Vec::new();
         while let Ok(cmd) = rx.try_recv() {
