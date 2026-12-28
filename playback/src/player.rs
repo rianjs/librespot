@@ -2182,6 +2182,7 @@ impl PlayerInternal {
             } => {
                 let track_id = track_id.clone();
 
+                stream_loader_controller.set_paused(false);
                 stream_loader_controller.prime_playback();
                 self.state.paused_to_playing();
                 self.send_event(PlayerEvent::Playing {
@@ -2208,10 +2209,16 @@ impl PlayerInternal {
                 ref track_id,
                 play_request_id,
                 stream_position_ms,
+                ref stream_loader_controller,
                 ..
             } => {
                 let track_id = track_id.clone();
 
+                // Keep the current download and any requested buffer. Once
+                // those finish, pause automatic backfill until play resumes.
+                if !resume_queued {
+                    stream_loader_controller.set_paused(true);
+                }
                 self.state.playing_to_paused();
 
                 if !resume_queued {
@@ -2383,6 +2390,9 @@ impl PlayerInternal {
     ) {
         // A preload can sit unused for minutes. Keep its probe ranges,
         // but only let the selected item start background read-ahead.
+        loaded_track
+            .stream_loader_controller
+            .set_paused(!start_playback);
         loaded_track.stream_loader_controller.set_stream_mode();
         let audio_item = Box::new(loaded_track.audio_item.clone());
 

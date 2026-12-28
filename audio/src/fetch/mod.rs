@@ -326,6 +326,14 @@ impl StreamLoaderController {
         }
     }
 
+    /// Pause only autonomous backfill. Keep the normal read window
+    /// for a manual seek so the decoder has a buffer when play resumes.
+    pub fn set_paused(&self, paused: bool) {
+        if let Some(shared) = &self.stream_shared {
+            shared.paused.store(paused, Ordering::Release);
+        }
+    }
+
     /// A buffered Ogg page can play for a while before the next Read.
     /// On slow links start fetching during that interval, only once the
     /// user selects the track. On fast links avoid an extra request for
@@ -424,6 +432,7 @@ struct AudioFileShared {
     cond: Condvar,
     download_status: Mutex<AudioFileDownloadStatus>,
     download_streaming: AtomicBool,
+    paused: AtomicBool,
     ping_time_ms: AtomicUsize,
     read_position: AtomicUsize,
     throughput: AtomicUsize,
@@ -441,6 +450,10 @@ impl AudioFileShared {
 
     fn is_download_streaming(&self) -> bool {
         self.download_streaming.load(Ordering::Acquire)
+    }
+
+    fn can_backfill(&self) -> bool {
+        self.is_download_streaming() && !self.paused.load(Ordering::Acquire)
     }
 
     fn set_download_streaming(&self, streaming: bool) {
@@ -632,6 +645,7 @@ impl AudioFileStreaming {
             bytes_per_second,
             cond: Condvar::new(),
             download_status: Mutex::new(AudioFileDownloadStatus::opening(initial)),
+            paused: AtomicBool::new(false),
             download_streaming: AtomicBool::new(false),
             ping_time_ms: AtomicUsize::new(0),
             read_position: AtomicUsize::new(0),
@@ -883,6 +897,7 @@ mod tests {
                     requested: downloaded.clone(),
                     downloaded,
                 }),
+                paused: AtomicBool::new(false),
                 download_streaming: AtomicBool::new(true),
                 ping_time_ms: AtomicUsize::new(0),
                 read_position: AtomicUsize::new(0),
@@ -1079,6 +1094,41 @@ mod tests {
                 assert_eq!(&buf, b"cd");
             }
         }
+    }
+
+    #[test]
+    fn paused_stream_skips_backfill_but_keeps_its_explicit_buffer() {
+        let file = NamedTempFile::new().unwrap();
+        let mut reader = stream(&file, 600_000);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        reader.stream_loader_command_tx = tx;
+        let shared = reader.shared.clone();
+        *shared.download_status.lock().unwrap() =
+            AudioFileDownloadStatus::opening(Range::new(0, 65_536));
+        let mut audio = AudioFile::Streaming(reader);
+        let ctl = audio.get_stream_loader_controller().unwrap();
+        assert!(shared.can_backfill());
+        ctl.set_paused(true);
+        assert!(!shared.can_backfill());
+
+        // Seeking temporarily changes the download strategy. It must
+        // neither resume backfill nor suppress an explicit read-ahead.
+        audio.seek(SeekFrom::Start(200_000)).unwrap();
+        assert!(shared.is_download_streaming());
+        assert!(!shared.can_backfill());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(StreamLoaderCommand::Prioritize(200_000))
+        ));
+        ctl.fetch_next_and_wait(100_000, 0).unwrap();
+        let Ok(StreamLoaderCommand::Fetch(window)) = rx.try_recv() else {
+            panic!("missing buffer request");
+        };
+        assert_eq!((window.start, window.length), (200_000, 100_000));
+        ctl.set_paused(false);
+        assert!(shared.can_backfill());
+        ctl.set_random_access_mode();
+        assert!(!shared.can_backfill());
     }
 
     #[test]

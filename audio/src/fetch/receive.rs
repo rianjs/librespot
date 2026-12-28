@@ -656,7 +656,7 @@ pub(super) async fn audio_file_fetch(
         }
 
         fetch.dispatch()?;
-        if allow_prefetch && fetch.shared.is_download_streaming() && fetch.queue.active.is_none() {
+        if allow_prefetch && fetch.shared.can_backfill() && fetch.queue.active.is_none() {
             let bytes_pending: usize = {
                 let download_status = fetch
                     .shared
