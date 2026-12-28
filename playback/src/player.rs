@@ -108,13 +108,19 @@ static PLAYER_COUNTER: AtomicUsize = AtomicUsize::new(0);
 // hold this lock during network I/O or on the output callback.
 #[derive(Default)]
 struct PendingReads {
-    last_seek: Option<Arc<Scrub>>,
+    last_seek: Option<Arc<ReadCancellation>>,
+    replacement: Option<Arc<ReadCancellation>>,
     packet: Option<StreamLoaderController>,
     interrupted: bool,
 }
 
 impl PendingReads {
-    fn interrupt(&mut self) {
+    fn interrupt(&mut self, replace: bool) {
+        if replace {
+            if let Some(load) = &self.replacement {
+                load.cancel();
+            }
+        }
         if let Some(seek) = &self.last_seek {
             seek.cancel();
         }
@@ -125,15 +131,16 @@ impl PendingReads {
     }
 }
 
-// Only consecutive interactive seeks may supersede one another. Ordinary
-// seeks, pause/resume and automatic advances retain FIFO semantics.
+// A token can be cancelled before work starts or while a decoder read
+// is in progress. Synchronize registration with cancellation so neither
+// side can miss the other. Never hold the guard across decoder work.
 #[derive(Default)]
-struct Scrub {
+struct ReadCancellation {
     cancelled: AtomicBool,
     active: std::sync::Mutex<Option<StreamLoaderController>>,
 }
 
-impl Scrub {
+impl ReadCancellation {
     fn cancel(&self) {
         let active = self.active.lock().unwrap();
         self.cancelled.store(true, Ordering::Release);
@@ -142,22 +149,12 @@ impl Scrub {
         }
     }
 
-    fn begin(&self, state: &PlayerState) -> bool {
+    fn begin(&self, stream: Option<&StreamLoaderController>) -> bool {
         let mut active = self.active.lock().unwrap();
         if self.cancelled.load(Ordering::Acquire) {
             return false;
         }
-        if let PlayerState::Playing {
-            stream_loader_controller,
-            ..
-        }
-        | PlayerState::Paused {
-            stream_loader_controller,
-            ..
-        } = state
-        {
-            *active = Some(stream_loader_controller.clone());
-        }
+        *active = stream.cloned();
         true
     }
 
@@ -175,7 +172,7 @@ impl Scrub {
 
 enum PlayerCommand {
     Load {
-        replace_buffer: bool,
+        replacement: Option<Arc<ReadCancellation>>,
         track_id: SpotifyUri,
         play: bool,
         position_ms: u32,
@@ -188,7 +185,7 @@ enum PlayerCommand {
     Stop,
     StopReplacing,
     Seek(u32),
-    Scrub(u32, Arc<Scrub>),
+    Scrub(u32, Arc<ReadCancellation>),
     SetSession(Session),
     AddEventSender(mpsc::UnboundedSender<PlayerEvent>),
     SetSinkEventCallback(Option<SinkEventCallback>),
@@ -624,27 +621,25 @@ impl Player {
                 PlayerCommand::Scrub(_, seek) => Some(seek.clone()),
                 _ => None,
             };
-            let supersedes = next.is_some()
-                || matches!(
-                    cmd,
-                    PlayerCommand::Stop
-                        | PlayerCommand::StopReplacing
-                        | PlayerCommand::Load {
-                            replace_buffer: true,
-                            ..
-                        }
-                );
+            let replacement = match &cmd {
+                PlayerCommand::Load { replacement, .. } => replacement.clone(),
+                _ => None,
+            };
+            // A scrub applies to the selected track and cannot cancel its load.
+            let replace = replacement.is_some() || matches!(cmd, PlayerCommand::StopReplacing);
+            let supersedes = next.is_some() || replace || matches!(cmd, PlayerCommand::Stop);
             // Publish the successor before waking the old reader. It must be
             // visible when the player returns to polling commands.
             if let Err(e) = commands.send(cmd) {
                 error!("Player Commands Error: {e}");
             } else if supersedes {
-                reads.interrupt();
+                reads.interrupt(replace);
             }
             // A predictive hint changes no transport state. A subsequent
             // click can still interrupt the seek that precedes the hint.
             if !hint {
                 reads.last_seek = next;
+                reads.replacement = replacement;
                 reads.packet = None;
             }
         }
@@ -652,7 +647,7 @@ impl Player {
 
     pub fn load(&self, track_id: SpotifyUri, start_playing: bool, position_ms: u32) {
         self.command(PlayerCommand::Load {
-            replace_buffer: false,
+            replacement: None,
             track_id,
             play: start_playing,
             position_ms,
@@ -663,7 +658,7 @@ impl Player {
     /// track, even if the next track is preloaded. For gapless advance use load.
     pub fn load_replacing(&self, track_id: SpotifyUri, start_playing: bool, position_ms: u32) {
         self.command(PlayerCommand::Load {
-            replace_buffer: true,
+            replacement: Some(Arc::default()),
             track_id,
             play: start_playing,
             position_ms,
@@ -787,7 +782,7 @@ impl Drop for Player {
     fn drop(&mut self) {
         debug!("Shutting down player thread ...");
         self.commands = None;
-        self.reads.lock().unwrap().interrupt();
+        self.reads.lock().unwrap().interrupt(true);
         if let Some(handle) = self.thread_handle.take() {
             if let Err(e) = handle.join() {
                 error!("Player thread Error: {e:?}");
@@ -1670,7 +1665,12 @@ impl PlayerInternal {
             if let Some(cmd) = cmd {
                 let repoll = matches!(
                     cmd,
-                    PlayerCommand::Scrub(..) | PlayerCommand::Preload { .. }
+                    PlayerCommand::Scrub(..)
+                        | PlayerCommand::Preload { .. }
+                        | PlayerCommand::Load {
+                            replacement: Some(_),
+                            ..
+                        }
                 );
                 // Keep both transport events, but avoid cycling a running
                 // device if the very next command already resumes playback.
@@ -1803,6 +1803,7 @@ impl PlayerInternal {
                             continue;
                         }
                         reads.last_seek = None;
+                        reads.replacement = None;
                         reads.packet = Some(stream_loader_controller.clone());
                     }
                     let result = decoder.next_packet_with_buffer(&mut player.packet_buffer);
@@ -2339,7 +2340,7 @@ impl PlayerInternal {
         &mut self,
         track_id: SpotifyUri,
         play_request_id_option: Option<u64>,
-        replace_buffer: bool,
+        replacement: Option<&ReadCancellation>,
         play: bool,
         position_ms: u32,
     ) -> PlayerResult {
@@ -2347,6 +2348,24 @@ impl PlayerInternal {
             play_request_id_option.unwrap_or(self.play_request_id_generator.get());
 
         self.send_event(PlayerEvent::PlayRequestIdChanged { play_request_id });
+
+        // Consumers match request IDs to intents in FIFO order, even when
+        // they have already replaced this selection. Skip only the work.
+        if replacement.is_some_and(|load| load.cancelled.load(Ordering::Acquire)) {
+            return Ok(());
+        }
+        let reposition = |decoder: &mut Decoder,
+                          stream: &StreamLoaderController|
+         -> Result<Option<u32>, Error> {
+            if replacement.is_some_and(|load| !load.begin(Some(stream))) {
+                return Ok(None);
+            }
+            let result = decoder.seek(position_ms);
+            if replacement.is_some_and(ReadCancellation::finish) {
+                return Ok(None);
+            }
+            Ok(Some(result?))
+        };
 
         if !self.config.gapless {
             self.ensure_sink_stopped(if play {
@@ -2370,11 +2389,23 @@ impl PlayerInternal {
         // This is the case if we're repeating the same track again.
         if let PlayerState::EndOfTrack {
             track_id: previous_track_id,
+            loaded_track,
             ..
-        } = &self.state
+        } = &mut self.state
         {
             if *previous_track_id == track_id {
-                let mut loaded_track = match mem::replace(&mut self.state, PlayerState::Invalid) {
+                // Leave a usable state in place if the reposition is interrupted.
+                if replacement.is_some() || position_ms != loaded_track.stream_position_ms {
+                    let Some(at) = reposition(
+                        &mut loaded_track.decoder,
+                        &loaded_track.stream_loader_controller,
+                    )?
+                    else {
+                        return Ok(());
+                    };
+                    loaded_track.stream_position_ms = at;
+                }
+                let loaded_track = match mem::replace(&mut self.state, PlayerState::Invalid) {
                     PlayerState::EndOfTrack { loaded_track, .. } => loaded_track,
                     _ => {
                         return Err(Error::internal(format!(
@@ -2384,10 +2415,6 @@ impl PlayerInternal {
                     }
                 };
 
-                if position_ms != loaded_track.stream_position_ms {
-                    // This may be blocking.
-                    loaded_track.stream_position_ms = loaded_track.decoder.seek(position_ms)?;
-                }
                 self.preload = PlayerPreload::None;
                 self.start_playback(track_id, play_request_id, loaded_track, play);
                 if let PlayerState::Invalid = self.state {
@@ -2405,12 +2432,14 @@ impl PlayerInternal {
             track_id: ref current_track_id,
             ref mut stream_position_ms,
             ref mut decoder,
+            ref stream_loader_controller,
             ..
         }
         | PlayerState::Paused {
             track_id: ref current_track_id,
             ref mut stream_position_ms,
             ref mut decoder,
+            ref stream_loader_controller,
             ..
         } = self.state
         {
@@ -2418,9 +2447,11 @@ impl PlayerInternal {
                 // we can use the current decoder. Ensure it's at the correct position.
                 // An interrupted scrub can leave the decoder away from its
                 // last reported position. Explicit replay must reposition.
-                if replace_buffer || position_ms != *stream_position_ms {
-                    // This may be blocking.
-                    *stream_position_ms = decoder.seek(position_ms)?;
+                if replacement.is_some() || position_ms != *stream_position_ms {
+                    let Some(at) = reposition(decoder, stream_loader_controller)? else {
+                        return Ok(());
+                    };
+                    *stream_position_ms = at;
                 }
 
                 // Move the info from the current state into a PlayerLoadedTrackData so we can use
@@ -2495,8 +2526,14 @@ impl PlayerInternal {
                 } = preload
                 {
                     if position_ms != loaded_track.stream_position_ms {
-                        // This may be blocking
-                        loaded_track.stream_position_ms = loaded_track.decoder.seek(position_ms)?;
+                        let Some(at) = reposition(
+                            &mut loaded_track.decoder,
+                            &loaded_track.stream_loader_controller,
+                        )?
+                        else {
+                            return Ok(());
+                        };
+                        loaded_track.stream_position_ms = at;
                     }
                     self.start_playback(track_id, play_request_id, *loaded_track, play);
                     return Ok(());
@@ -2605,7 +2642,11 @@ impl PlayerInternal {
         }
     }
 
-    fn handle_command_seek(&mut self, position_ms: u32, scrub: Option<&Scrub>) -> PlayerResult {
+    fn handle_command_seek(
+        &mut self,
+        position_ms: u32,
+        scrub: Option<&ReadCancellation>,
+    ) -> PlayerResult {
         // Serialize the cut with writes. Discarding from the caller after
         // enqueueing the command could also erase the first post-seek PCM.
         if matches!(
@@ -2629,7 +2670,7 @@ impl PlayerInternal {
             return self.handle_command_load(
                 track_id.clone(),
                 Some(play_request_id),
-                false,
+                None,
                 start_playback,
                 position_ms,
             );
@@ -2689,22 +2730,39 @@ impl PlayerInternal {
         debug!("command={cmd:?}");
         match cmd {
             PlayerCommand::Load {
-                replace_buffer,
+                replacement,
                 track_id,
                 play,
                 position_ms,
             } => {
-                if replace_buffer {
+                if replacement.is_some() {
                     self.sink.discard_pending();
                 }
-                self.handle_command_load(track_id, None, replace_buffer, play, position_ms)?;
+                self.handle_command_load(
+                    track_id,
+                    None,
+                    replacement.as_deref(),
+                    play,
+                    position_ms,
+                )?;
             }
 
             PlayerCommand::Preload { track_id } => self.handle_command_preload(track_id),
 
             PlayerCommand::Seek(position_ms) => self.handle_command_seek(position_ms, None)?,
             PlayerCommand::Scrub(position, seek) => {
-                if seek.begin(&self.state) {
+                let stream = match &self.state {
+                    PlayerState::Playing {
+                        stream_loader_controller,
+                        ..
+                    }
+                    | PlayerState::Paused {
+                        stream_loader_controller,
+                        ..
+                    } => Some(stream_loader_controller),
+                    _ => None,
+                };
+                if seek.begin(stream) {
                     let result = self.handle_command_seek(position, Some(&seek));
                     if !seek.finish() {
                         result?;
@@ -3386,6 +3444,36 @@ mod tests {
     }
 
     #[test]
+    fn replacements_cancel_replays_but_scrubs_use_the_new_selection() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let player = Player {
+            reads: Default::default(),
+            commands: Some(tx),
+            thread_handle: None,
+        };
+        let uri = SpotifyUri::from_uri("spotify:track:0000000000000000000001").unwrap();
+        player.load_replacing(uri.clone(), true, 1000);
+        player.preload(uri.clone());
+        player.load_replacing(uri.clone(), true, 2000);
+        player.seek_latest(3000);
+        player.load_replacing(uri.clone(), true, 4000);
+        player.load(uri.clone(), true, 0);
+        player.load_replacing(uri, true, 5000);
+        player.stop_replacing();
+        let mut cancelled = vec![];
+        while let Ok(cmd) = rx.try_recv() {
+            if let PlayerCommand::Load {
+                replacement: Some(token),
+                ..
+            } = cmd
+            {
+                cancelled.push(token.cancelled.load(Ordering::Acquire));
+            }
+        }
+        assert_eq!(cancelled, [true, false, false, true]);
+    }
+
+    #[test]
     fn stalled_packets_follow_transport_order() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let player = Player {
@@ -3424,10 +3512,10 @@ mod tests {
         player.load_replacing(uri.clone(), true, 0);
         player.load(uri, true, 0);
         for expected in [false, true, false] {
-            let PlayerCommand::Load { replace_buffer, .. } = rx.try_recv().unwrap() else {
+            let PlayerCommand::Load { replacement, .. } = rx.try_recv().unwrap() else {
                 panic!("expected a load");
             };
-            assert_eq!(replace_buffer, expected);
+            assert_eq!(replacement.is_some(), expected);
         }
     }
 }
