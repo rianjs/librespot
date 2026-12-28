@@ -126,7 +126,7 @@ impl PendingReads {
 }
 
 // Only consecutive interactive seeks may supersede one another. Ordinary
-// seeks, transport commands and automatic advances retain FIFO semantics.
+// seeks, pause/resume and automatic advances retain FIFO semantics.
 #[derive(Default)]
 struct Scrub {
     cancelled: AtomicBool,
@@ -626,10 +626,11 @@ impl Player {
             let supersedes = next.is_some()
                 || matches!(
                     cmd,
-                    PlayerCommand::Load {
-                        replace_buffer: true,
-                        ..
-                    }
+                    PlayerCommand::Stop
+                        | PlayerCommand::Load {
+                            replace_buffer: true,
+                            ..
+                        }
                 );
             // Publish the successor before waking the old reader. It must be
             // visible when the player returns to polling commands.
@@ -2013,6 +2014,9 @@ impl PlayerInternal {
     }
 
     fn handle_player_stop(&mut self) {
+        // Explicit stop also ends speculative work, even if the only
+        // pending item was a preload. Pause and automatic loads retain it.
+        self.preload = PlayerPreload::None;
         match self.state {
             PlayerState::Playing {
                 ref track_id,
@@ -3353,13 +3357,18 @@ mod tests {
         player.seek_latest(4);
         player.preload(uri.clone());
         player.load_replacing(uri, true, 0);
+        player.seek_latest(5);
+        player.stop();
         let mut positions = Vec::new();
         while let Ok(cmd) = rx.try_recv() {
             if let PlayerCommand::Scrub(position, seek) = cmd {
                 positions.push((position, seek.cancelled.load(Ordering::Acquire)));
             }
         }
-        assert_eq!(positions, [(1, true), (2, false), (3, false), (4, true)]);
+        assert_eq!(
+            positions,
+            [(1, true), (2, false), (3, false), (4, true), (5, true)]
+        );
     }
 
     #[test]
