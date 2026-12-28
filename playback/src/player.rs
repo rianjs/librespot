@@ -2228,7 +2228,11 @@ impl PlayerInternal {
                 ..
             } => {
                 *start_playback = false;
+                // A gapless transition can leave the previous sink running.
+                // Pausing here must still restart the device on the next play.
+                self.ensure_sink_stopped(SinkStop::Pause);
             }
+            PlayerState::EndOfTrack { .. } => self.ensure_sink_stopped(SinkStop::Pause),
             _ => error!("Player::pause called from invalid state: {:?}", self.state),
         }
     }
