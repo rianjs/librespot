@@ -822,6 +822,7 @@ enum PlayerState {
         track_id: SpotifyUri,
         play_request_id: u64,
         start_playback: bool,
+        reusable_position_ms: Option<u32>,
         loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send>>,
     },
     Paused {
@@ -862,6 +863,41 @@ enum PlayerState {
 }
 
 impl PlayerState {
+    fn covers_preload(&self, uri: &SpotifyUri) -> bool {
+        match self {
+            Self::Playing { track_id, .. }
+            | Self::Paused { track_id, .. }
+            | Self::EndOfTrack { track_id, .. } => track_id == uri,
+            // A failed open stays in Loading until the next command. Allow a retry.
+            Self::Loading {
+                track_id,
+                loader,
+                reusable_position_ms,
+                ..
+            } => track_id == uri && reusable_position_ms.is_some() && !loader.is_terminated(),
+            Self::Stopped | Self::Invalid => false,
+        }
+    }
+
+    fn reuse_loading(&mut self, uri: &SpotifyUri, position: u32, request: u64, play: bool) -> bool {
+        if let Self::Loading {
+            track_id,
+            reusable_position_ms,
+            play_request_id,
+            start_playback,
+            loader,
+        } = self
+        {
+            if track_id == uri && *reusable_position_ms == Some(position) && !loader.is_terminated()
+            {
+                *play_request_id = request;
+                *start_playback = play;
+                return true;
+            }
+        }
+        false
+    }
+
     fn is_playing(&self) -> bool {
         use self::PlayerState::*;
         match *self {
@@ -1692,6 +1728,7 @@ impl PlayerInternal {
                 ref track_id,
                 start_playback,
                 play_request_id,
+                ..
             } = self.state
             {
                 // The loader may be terminated if we are trying to load the same track
@@ -2555,6 +2592,15 @@ impl PlayerInternal {
             position_ms,
         });
 
+        // The command and its request ID are new, but preparation is identical.
+        if self
+            .state
+            .reuse_loading(&track_id, position_ms, play_request_id, play)
+        {
+            self.preload = PlayerPreload::None;
+            return Ok(());
+        }
+
         // Try to extract a pending loader from the preloading mechanism
         let loader = if let PlayerPreload::Loading {
             track_id: loaded_track_id,
@@ -2588,6 +2634,7 @@ impl PlayerInternal {
             track_id,
             play_request_id,
             start_playback: play,
+            reusable_position_ms: Some(position_ms),
             loader,
         };
 
@@ -2596,47 +2643,20 @@ impl PlayerInternal {
 
     fn handle_command_preload(&mut self, track_id: SpotifyUri) {
         debug!("Preloading track");
-        let mut preload_track = true;
-        // check whether the track is already loaded somewhere or being loaded.
         if let PlayerPreload::Loading {
-            track_id: currently_loading,
-            ..
+            track_id: pending, ..
         }
         | PlayerPreload::Ready {
-            track_id: currently_loading,
-            ..
+            track_id: pending, ..
         } = &self.preload
         {
-            if *currently_loading == track_id {
-                // we're already preloading the requested track.
-                preload_track = false;
-            } else {
-                // we're preloading something else - cancel it.
-                self.preload = PlayerPreload::None;
+            if pending == &track_id {
+                return;
             }
+            self.preload = PlayerPreload::None;
         }
 
-        if let PlayerState::Playing {
-            track_id: current_track_id,
-            ..
-        }
-        | PlayerState::Paused {
-            track_id: current_track_id,
-            ..
-        }
-        | PlayerState::EndOfTrack {
-            track_id: current_track_id,
-            ..
-        } = &self.state
-        {
-            if *current_track_id == track_id {
-                // we already have the requested track loaded.
-                preload_track = false;
-            }
-        }
-
-        // schedule the preload of the current track if desired.
-        if preload_track {
+        if !self.state.covers_preload(&track_id) {
             let loader = self.load_track(track_id.clone(), 0, LoadKind::Preload);
             self.preload = PlayerPreload::Loading {
                 track_id,
@@ -2784,7 +2804,18 @@ impl PlayerInternal {
                 self.handle_player_stop();
             }
 
-            PlayerCommand::SetSession(session) => self.session = session,
+            PlayerCommand::SetSession(session) => {
+                // Never promote work started with the previous credentials.
+                self.preload = PlayerPreload::None;
+                if let PlayerState::Loading {
+                    reusable_position_ms,
+                    ..
+                } = &mut self.state
+                {
+                    *reusable_position_ms = None;
+                }
+                self.session = session;
+            }
 
             PlayerCommand::AddEventSender(sender) => self.event_senders.push(sender),
 
@@ -3124,6 +3155,36 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_selection_keeps_live_preparation_but_updates_the_intent() {
+        let uri = SpotifyUri::from_uri("spotify:track:0000000000000000000001").unwrap();
+        let other = SpotifyUri::from_uri("spotify:track:0000000000000000000002").unwrap();
+        let mut state = PlayerState::Loading {
+            track_id: uri.clone(),
+            play_request_id: 1,
+            start_playback: false,
+            reusable_position_ms: Some(42),
+            loader: Box::pin(async { Err(()) }.fuse()),
+        };
+        assert!(state.covers_preload(&uri));
+        assert!(!state.covers_preload(&other));
+        assert!(!state.reuse_loading(&other, 42, 2, true));
+        assert!(!state.reuse_loading(&uri, 0, 2, true));
+        assert!(state.reuse_loading(&uri, 42, 3, true));
+        let PlayerState::Loading {
+            play_request_id: 3,
+            start_playback: true,
+            loader,
+            ..
+        } = &mut state
+        else {
+            panic!("lost the latest intent")
+        };
+        assert!(matches!(loader.as_mut().now_or_never(), Some(Err(()))));
+        assert!(!state.covers_preload(&uri));
+        assert!(!state.reuse_loading(&uri, 42, 4, false));
+    }
 
     #[test]
     fn subfile_positions_exclude_the_spotify_header() -> io::Result<()> {
