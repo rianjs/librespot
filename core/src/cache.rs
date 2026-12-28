@@ -1,6 +1,5 @@
 use std::{
     cmp::Reverse,
-    collections::HashMap,
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
@@ -28,12 +27,10 @@ impl From<CacheError> for Error {
     }
 }
 
-/// Some kind of data structure that holds some paths, the size of these files and a timestamp.
-/// It keeps track of the file sizes and is able to pop the path with the oldest timestamp if
-/// a given limit is exceeded.
+/// Each path has one eviction record. Oldest access wins. When access
+/// times tie, reclaim the larger file first.
 struct SizeLimiter {
-    queue: PriorityQueue<PathBuf, Reverse<SystemTime>>,
-    sizes: HashMap<PathBuf, u64>,
+    queue: PriorityQueue<PathBuf, (Reverse<SystemTime>, u64)>,
     size_limit: u64,
     in_use: u64,
 }
@@ -43,7 +40,6 @@ impl SizeLimiter {
     fn new(limit: u64) -> Self {
         Self {
             queue: PriorityQueue::new(),
-            sizes: HashMap::new(),
             size_limit: limit,
             in_use: 0,
         }
@@ -53,13 +49,10 @@ impl SizeLimiter {
     ///
     /// If this file is already contained, it will be updated accordingly.
     fn add(&mut self, file: &Path, size: u64, accessed: SystemTime) {
-        self.in_use += size;
-        self.queue.push(file.to_owned(), Reverse(accessed));
-        if let Some(old_size) = self.sizes.insert(file.to_owned(), size) {
-            // It's important that decreasing happens after
-            // increasing the size, to prevent an overflow.
+        if let Some((_, old_size)) = self.queue.push(file.to_owned(), (Reverse(accessed), size)) {
             self.in_use -= old_size;
         }
+        self.in_use += size;
     }
 
     /// Returns true if the limit is exceeded.
@@ -73,42 +66,26 @@ impl SizeLimiter {
     /// The entry is removed from the data structure, but the caller is responsible
     /// to delete the file in the file system.
     fn pop(&mut self) -> Option<PathBuf> {
-        if self.exceeds_limit() {
-            if let Some((next, _)) = self.queue.pop() {
-                if let Some(size) = self.sizes.remove(&next) {
-                    self.in_use -= size;
-                } else {
-                    error!("`queue` and `sizes` should have the same keys.");
-                }
-                Some(next)
-            } else {
-                error!("in_use was > 0, so the queue should have contained an item.");
-                None
-            }
-        } else {
-            None
+        if !self.exceeds_limit() {
+            return None;
         }
+        let (path, (_, size)) = self.queue.pop()?;
+        self.in_use -= size;
+        Some(path)
     }
 
     /// Updates the timestamp of an existing element. Returns `true` if the item did exist.
     fn update(&mut self, file: &Path, access_time: SystemTime) -> bool {
         self.queue
-            .change_priority(file, Reverse(access_time))
-            .is_some()
+            .change_priority_by(file, |(accessed, _)| *accessed = Reverse(access_time))
     }
 
     /// Removes an element with the specified path. Returns `true` if the item did exist.
     fn remove(&mut self, file: &Path) -> bool {
-        if self.queue.remove(file).is_none() {
+        let Some((_, (_, size))) = self.queue.remove(file) else {
             return false;
-        }
-
-        if let Some(size) = self.sizes.remove(file) {
-            self.in_use -= size;
-        } else {
-            error!("`queue` and `sizes` should have the same keys.");
-        }
-
+        };
+        self.in_use -= size;
         true
     }
 }
@@ -557,6 +534,26 @@ mod test {
 
     fn ordered_time(v: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(v)
+    }
+
+    #[test]
+    fn replacing_and_touching_files_keep_one_size_per_path() {
+        let mut limiter = SizeLimiter::new(500);
+        let a = Path::new("a");
+        let b = Path::new("b");
+        limiter.add(a, 800, ordered_time(1));
+        limiter.add(a, 200, ordered_time(1));
+        limiter.add(b, 300, ordered_time(2));
+        assert_eq!(limiter.in_use, 500);
+        assert_eq!(limiter.pop(), None);
+        limiter.add(a, 250, ordered_time(1));
+        assert!(limiter.update(a, ordered_time(2)));
+        assert_eq!(limiter.pop().as_deref(), Some(b));
+        assert_eq!(limiter.in_use, 250);
+        assert!(!limiter.remove(b));
+        assert!(limiter.remove(a));
+        assert_eq!(limiter.in_use, 0);
+        assert!(!limiter.update(a, ordered_time(3)));
     }
 
     #[test]
