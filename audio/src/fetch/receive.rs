@@ -76,7 +76,10 @@ async fn receive_body(
             return Err(Error::data_loss("oversized audio range"));
         }
         while !frame.is_empty() {
-            let target = if *published < 32 * 1024 {
+            // An Ogg probe may need a whole page (up to 65,307 bytes)
+            // plus decoder read-ahead. Don't make each step of a seek
+            // wait for a bulk batch before the next probe can start.
+            let target = if *published < 96 * 1024 {
                 16 * 1024
             } else {
                 64 * 1024
