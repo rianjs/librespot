@@ -51,6 +51,7 @@ pub type PlayerResult = Result<(), Error>;
 pub struct Player {
     commands: Option<mpsc::UnboundedSender<PlayerCommand>>,
     thread_handle: Option<thread::JoinHandle<()>>,
+    last_seek: std::sync::Mutex<Option<Arc<Scrub>>>,
 }
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
@@ -102,6 +103,13 @@ struct PlayerInternal {
 
 static PLAYER_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+// Only adjacent interactive seeks may supersede one another. Ordinary
+// seeks, transport commands and automatic advances retain FIFO semantics.
+#[derive(Default)]
+struct Scrub {
+    cancelled: AtomicBool,
+}
+
 enum PlayerCommand {
     Load {
         replace_buffer: bool,
@@ -116,6 +124,7 @@ enum PlayerCommand {
     Pause,
     Stop,
     Seek(u32),
+    Scrub(u32, Arc<Scrub>),
     SetSession(Session),
     AddEventSender(mpsc::UnboundedSender<PlayerEvent>),
     SetSinkEventCallback(Option<SinkEventCallback>),
@@ -527,6 +536,7 @@ impl Player {
         });
 
         Arc::new(Self {
+            last_seek: Default::default(),
             commands: Some(cmd_tx),
             thread_handle: Some(handle),
         })
@@ -541,6 +551,25 @@ impl Player {
 
     fn command(&self, cmd: PlayerCommand) {
         if let Some(commands) = self.commands.as_ref() {
+            let mut previous = self.last_seek.lock().unwrap();
+            let next = match &cmd {
+                PlayerCommand::Scrub(_, seek) => Some(seek.clone()),
+                _ => None,
+            };
+            if next.is_some()
+                || matches!(
+                    cmd,
+                    PlayerCommand::Load {
+                        replace_buffer: true,
+                        ..
+                    }
+                )
+            {
+                if let Some(seek) = previous.as_ref() {
+                    seek.cancelled.store(true, Ordering::Release);
+                }
+            }
+            *previous = next;
             if let Err(e) = commands.send(cmd) {
                 error!("Player Commands Error: {e}");
             }
@@ -585,6 +614,12 @@ impl Player {
 
     pub fn seek(&self, position_ms: u32) {
         self.command(PlayerCommand::Seek(position_ms));
+    }
+
+    /// Seek for an interactive scrubber. A newer consecutive scrub or an
+    /// explicit track replacement can supersede a pending position.
+    pub fn seek_latest(&self, position_ms: u32) {
+        self.command(PlayerCommand::Scrub(position_ms, Arc::default()));
     }
 
     pub fn set_session(&self, session: Session) {
@@ -1551,6 +1586,7 @@ impl PlayerInternal {
             };
 
             if let Some(cmd) = cmd {
+                let scrub = matches!(cmd, PlayerCommand::Scrub(..));
                 // Keep both transport events, but avoid cycling a running
                 // device if the very next command already resumes playback.
                 if matches!(
@@ -1561,6 +1597,10 @@ impl PlayerInternal {
                     self.handle_pause(true);
                 } else if let Err(e) = self.handle_command(cmd) {
                     error!("Error handling command: {e}");
+                }
+                // Re-poll commands before decoding an intermediate packet.
+                if scrub {
+                    continue;
                 }
             }
 
@@ -2541,6 +2581,11 @@ impl PlayerInternal {
             PlayerCommand::Preload { track_id } => self.handle_command_preload(track_id),
 
             PlayerCommand::Seek(position_ms) => self.handle_command_seek(position_ms)?,
+            PlayerCommand::Scrub(position, seek) => {
+                if !seek.cancelled.load(Ordering::Acquire) {
+                    self.handle_command_seek(position)?;
+                }
+            }
 
             PlayerCommand::Play => self.handle_play(),
 
@@ -2711,6 +2756,7 @@ impl fmt::Debug for PlayerCommand {
             PlayerCommand::Play => f.debug_tuple("Play").finish(),
             PlayerCommand::Pause => f.debug_tuple("Pause").finish(),
             PlayerCommand::Stop => f.debug_tuple("Stop").finish(),
+            PlayerCommand::Scrub(position, _) => f.debug_tuple("Scrub").field(&position).finish(),
             PlayerCommand::Seek(position) => f.debug_tuple("Seek").field(&position).finish(),
             PlayerCommand::SetSession(_) => f.debug_tuple("SetSession").finish(),
             PlayerCommand::AddEventSender(_) => f.debug_tuple("AddEventSender").finish(),
@@ -3178,9 +3224,35 @@ mod tests {
     }
 
     #[test]
+    fn interactive_seeks_only_supersede_adjacent_positions() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let player = Player {
+            last_seek: Default::default(),
+            commands: Some(tx),
+            thread_handle: None,
+        };
+        let uri = SpotifyUri::from_uri("spotify:track:0000000000000000000001").unwrap();
+        player.seek_latest(1);
+        player.seek_latest(2);
+        player.pause();
+        player.seek_latest(3);
+        player.load(uri.clone(), true, 0);
+        player.seek_latest(4);
+        player.load_replacing(uri, true, 0);
+        let mut positions = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let PlayerCommand::Scrub(position, seek) = cmd {
+                positions.push((position, seek.cancelled.load(Ordering::Acquire)));
+            }
+        }
+        assert_eq!(positions, [(1, true), (2, false), (3, false), (4, true)]);
+    }
+
+    #[test]
     fn only_explicit_replacement_discards_the_output_tail() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let player = Player {
+            last_seek: Default::default(),
             commands: Some(tx),
             thread_handle: None,
         };
