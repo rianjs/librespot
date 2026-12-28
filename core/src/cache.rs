@@ -48,8 +48,8 @@ impl SizeLimiter {
     /// Adds an entry to this data structure.
     ///
     /// If this file is already contained, it will be updated accordingly.
-    fn add(&mut self, file: &Path, size: u64, accessed: SystemTime) {
-        if let Some((_, old_size)) = self.queue.push(file.to_owned(), (Reverse(accessed), size)) {
+    fn add(&mut self, file: impl Into<PathBuf>, size: u64, accessed: SystemTime) {
+        if let Some((_, old_size)) = self.queue.push(file.into(), (Reverse(accessed), size)) {
             self.in_use -= old_size;
         }
         self.in_use += size;
@@ -98,9 +98,15 @@ struct FsSizeLimiter {
 }
 
 impl FsSizeLimiter {
-    /// Returns access time and file size of a given path.
-    fn get_metadata(file: &Path) -> io::Result<(SystemTime, u64)> {
-        let metadata = file.metadata()?;
+    /// Reuse the directory entry and avoid following a substituted link.
+    fn get_metadata(entry: &fs::DirEntry) -> io::Result<(SystemTime, u64)> {
+        let metadata = entry.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "audio cache entry changed type",
+            ));
+        }
 
         // The first of the following timestamps which is available will be chosen as access time:
         // 1. Access time
@@ -127,8 +133,8 @@ impl FsSizeLimiter {
     ) -> io::Result<()> {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
-            let path = entry.path();
             let mut load = || -> io::Result<()> {
+                let path = entry.path();
                 let kind = entry.file_type()?;
                 if kind.is_symlink() && inventory.is_some() {
                     return Err(io::Error::new(
@@ -139,11 +145,11 @@ impl FsSizeLimiter {
                 if kind.is_dir() || kind.is_symlink() {
                     Self::init_dir(limiter, &path, inventory)?;
                 } else if kind.is_file() {
-                    let (access_time, size) = Self::get_metadata(&path)?;
-                    limiter.add(&path, size, access_time);
+                    let (access_time, size) = Self::get_metadata(&entry)?;
                     if let Some(visit) = inventory {
                         visit(&path);
                     }
+                    limiter.add(path, size, access_time);
                 } else {
                     warn!("Unsupported file type in cache: {path:?}");
                 }
@@ -153,7 +159,7 @@ impl FsSizeLimiter {
                 if inventory.is_some() {
                     return Err(e);
                 }
-                warn!("Could not index {path:?} in cache: {e}");
+                warn!("Could not index {:?} in cache: {e}", entry.path());
             }
         }
         Ok(())
@@ -212,7 +218,7 @@ impl FsSizeLimiter {
             // repeatedly select the same locked file.
             let mut limiter = self.limiter.lock().expect(CACHE_LIMITER_POISON_MSG);
             for (path, accessed, size) in failed {
-                limiter.add(&path, size, accessed);
+                limiter.add(path, size, accessed);
             }
             return Err(err.into());
         }
@@ -614,6 +620,23 @@ mod test {
         Cache::new_audio_with_inventory(root.path(), 1, |p| found.push(p.to_owned())).unwrap();
         assert_eq!(found, std::slice::from_ref(&path));
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_rejects_a_link_substituted_after_listing() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("cached");
+        fs::write(&path, b"cached").unwrap();
+        let entry = fs::read_dir(root.path()).unwrap().next().unwrap().unwrap();
+        assert!(entry.file_type().unwrap().is_file());
+        let other = root.path().join("other");
+        fs::rename(&path, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert_eq!(
+            FsSizeLimiter::get_metadata(&entry).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[cfg(unix)]
