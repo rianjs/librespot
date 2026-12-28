@@ -348,11 +348,24 @@ impl StreamLoaderController {
             return;
         }
         let runway = params.prefetch_threshold_factor * measured as f32 / 1000.0;
-        if runway >= params.read_ahead_before_playback.as_secs_f32() {
-            let bytes =
-                params.read_ahead_during_playback.as_secs_f32() * shared.bytes_per_second as f32;
-            let _ = self.fetch_next_and_wait(bytes as usize, 0);
+        let startup = params.read_ahead_before_playback.as_secs_f32();
+        if runway < startup {
+            // Below twice the nominal bitrate, replenishing one second of
+            // audio takes over half a second even if the first byte was quick.
+            let throughput = shared.throughput();
+            if throughput == 0 || throughput >= shared.bytes_per_second.saturating_mul(2) {
+                return;
+            }
+            // Lower bitrates can have several seconds left in the prefix.
+            // In that case the next decoder read can start the window.
+            let buffered = (startup * shared.bytes_per_second as f32) as usize;
+            if self.range_available(Range::new(shared.read_position(), buffered)) {
+                return;
+            }
         }
+        let bytes =
+            params.read_ahead_during_playback.as_secs_f32() * shared.bytes_per_second as f32;
+        let _ = self.fetch_next_and_wait(bytes as usize, 0);
     }
 
     /// Local files and cache hits never wait on the download scheduler.
@@ -1296,6 +1309,47 @@ mod tests {
         shared.set_ping_time(Duration::from_millis(300));
         ctl.prime_playback();
         assert!(matches!(rx.try_recv(), Ok(StreamLoaderCommand::Fetch(_))));
+    }
+
+    #[test]
+    fn prime_slow_transfers_before_the_buffered_page_runs_out() {
+        let mut reader = stream(&NamedTempFile::new().unwrap(), 600_000);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        reader.stream_loader_command_tx = tx;
+        let shared = reader.shared.clone();
+        {
+            let mut status = shared.download_status.lock().unwrap();
+            status.requested = RangeSet::new();
+            status.downloaded = RangeSet::new();
+        }
+        let ctl = AudioFile::Streaming(reader)
+            .get_stream_loader_controller()
+            .unwrap();
+
+        shared.set_throughput(35_000);
+        ctl.prime_playback(); // Still missing the response time.
+        shared.set_ping_time(Duration::from_millis(180));
+        for rate in [0, 200_000, 2 * shared.bytes_per_second] {
+            shared.set_throughput(rate);
+            ctl.prime_playback();
+        }
+        assert!(rx.try_recv().is_err());
+
+        shared.set_throughput(35_000);
+        {
+            let mut status = shared.download_status.lock().unwrap();
+            let prefix = Range::new(0, shared.bytes_per_second);
+            status.requested.add_range(&prefix);
+            status.downloaded.add_range(&prefix);
+        }
+        ctl.prime_playback();
+        assert!(rx.try_recv().is_err());
+        shared.set_read_position(1);
+        ctl.prime_playback();
+        let Ok(StreamLoaderCommand::Fetch(window)) = rx.try_recv() else {
+            panic!("slow transfer did not request a playback window");
+        };
+        assert_eq!((window.start, window.length), (1, 100_000));
     }
 
     #[test]
