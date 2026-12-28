@@ -394,10 +394,46 @@ impl StreamLoaderController {
 }
 
 pub struct AudioFileStreaming {
+    probe: ProbeWindow,
     read_file: fs::File,
     position: u64,
     stream_loader_command_tx: mpsc::UnboundedSender<StreamLoaderCommand>,
     shared: Arc<AudioFileShared>,
+}
+
+// A random-access decoder probes several disjoint positions before
+// choosing one. Learn the largest contiguous read between those seeks.
+// Keep this hint local to the reader, independent of the codec and CDN.
+#[derive(Default)]
+struct ProbeWindow {
+    start: u64,
+    largest: usize,
+}
+
+impl ProbeWindow {
+    fn reposition(&mut self, from: u64, to: u64, streaming: bool) {
+        self.largest = if streaming {
+            0
+        } else {
+            self.largest.max(from.saturating_sub(self.start) as usize)
+        };
+        self.start = to;
+    }
+
+    fn request(&self, shared: &AudioFileShared, minimum: usize) -> usize {
+        if self.largest < minimum || minimum == 0 {
+            return 0;
+        }
+        // A small speculative tail can save a round trip when probes
+        // straddle a range boundary. Skip it on bandwidth-limited links.
+        let in_flight = shared.throughput() as f32 * shared.ping_time().as_secs_f32();
+        if in_flight < minimum as f32 * 0.375 {
+            return 0;
+        }
+        self.largest
+            .saturating_add(minimum / 4)
+            .min(minimum.saturating_mul(2))
+    }
 }
 
 struct AudioFileDownloadStatus {
@@ -672,6 +708,7 @@ impl AudioFileStreaming {
         Ok(AudioFileStreaming {
             read_file,
             position: 0,
+            probe: ProbeWindow::default(),
             stream_loader_command_tx,
             shared,
         })
@@ -691,8 +728,10 @@ impl Read for AudioFileStreaming {
             return Ok(0);
         }
 
-        let read_ahead_during_playback = AudioFetchParams::get().read_ahead_during_playback;
-        let length_to_request = if self.shared.is_download_streaming() {
+        let params = AudioFetchParams::get();
+        let streaming = self.shared.is_download_streaming();
+        let mut length_to_request = if streaming {
+            let read_ahead_during_playback = params.read_ahead_during_playback;
             let length_to_request = length
                 + (read_ahead_during_playback.as_secs_f32() * self.shared.bytes_per_second as f32)
                     as usize;
@@ -720,6 +759,14 @@ impl Read for AudioFileStreaming {
         let covered = download_status
             .requested
             .contained_length_from_value(offset);
+        // Enlarge only the first missing request after a jump. Preserve
+        // covered prefixes, in-flight reservations and the caller's read size.
+        if !streaming && covered == 0 && self.position == self.probe.start {
+            let hint = self
+                .probe
+                .request(&self.shared, params.minimum_download_size);
+            length_to_request = length.max(hint).min(self.shared.file_size - offset);
+        }
         if !download_status.downloaded.contains(offset) {
             // A sequential read may reach a gap behind older prefetches.
             // Promote an existing reservation without extending it.
@@ -838,6 +885,11 @@ impl Seek for AudioFileStreaming {
 
         let result = self.read_file.seek(pos);
         if let Ok(position) = result {
+            self.probe.reposition(
+                current_position,
+                position,
+                was_streaming || self.shared.is_download_streaming(),
+            );
             self.position = position;
             self.shared.set_read_position(position);
             if !available && position < self.shared.file_size as u64 {
@@ -884,6 +936,7 @@ mod tests {
         AudioFileStreaming {
             read_file: file.reopen().unwrap(),
             position: 0,
+            probe: ProbeWindow::default(),
             stream_loader_command_tx: mpsc::unbounded_channel().0,
             shared: Arc::new(AudioFileShared {
                 cdn_url: String::new(),
@@ -1093,6 +1146,67 @@ mod tests {
             if recover {
                 assert_eq!(&buf, b"cd");
             }
+        }
+    }
+
+    #[test]
+    fn larger_probes_require_both_read_history_and_bandwidth() {
+        let reader = stream(&NamedTempFile::new().unwrap(), 600_000);
+        let shared = &reader.shared;
+        let mut hint = ProbeWindow::default();
+        let block = 65_536;
+        shared.set_ping_time(Duration::from_millis(100));
+        shared.set_throughput(800_000);
+        hint.reposition(65_307, 500_000, false);
+        assert_eq!(hint.request(shared, block), 0);
+        hint.reposition(573_728, 100_000, false);
+        assert_eq!(hint.request(shared, block), 90_112);
+        shared.set_throughput(100_000);
+        assert_eq!(hint.request(shared, block), 0);
+        shared.set_throughput(800_000);
+        hint.reposition(400_000, 200_000, false);
+        assert_eq!(hint.request(shared, block), block * 2);
+        hint.reposition(280_000, 20_000, true);
+        assert_eq!(hint.request(shared, block), 0);
+    }
+
+    #[test]
+    fn learned_probe_stops_at_eof_and_leaves_an_existing_reservation_alone() {
+        let file = NamedTempFile::new().unwrap();
+        file.as_file().set_len(200_000).unwrap();
+        for reserved in [true, false] {
+            let mut reader = stream(&file, 200_000);
+            let shared = reader.shared.clone();
+            shared.set_download_streaming(false);
+            shared.set_ping_time(Duration::from_millis(100));
+            shared.set_throughput(800_000);
+            let tail = Range::new(125_000, 75_000);
+            {
+                let mut status = shared.download_status.lock().unwrap();
+                status.downloaded.subtract_range(&tail);
+                if !reserved {
+                    status.requested.subtract_range(&tail);
+                }
+            }
+            reader.read_exact(&mut vec![0; 73_728]).unwrap();
+            reader.seek(SeekFrom::Start(125_000)).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            reader.stream_loader_command_tx = tx;
+            let worker = std::thread::spawn(move || {
+                match rx.blocking_recv().unwrap() {
+                    StreamLoaderCommand::Prioritize(125_000) if reserved => (),
+                    StreamLoaderCommand::Buffer { window, wait: 1 } if !reserved => {
+                        assert_eq!((window.start, window.length), (tail.start, tail.length));
+                    }
+                    other => panic!("unexpected command {other:?}"),
+                }
+                let mut status = shared.download_status.lock().unwrap();
+                status.requested.add_range(&tail);
+                status.downloaded.add_range(&tail);
+                shared.cond.notify_all();
+            });
+            assert_eq!(reader.read(&mut [0; 8]).unwrap(), 8);
+            worker.join().unwrap();
         }
     }
 
