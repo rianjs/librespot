@@ -249,24 +249,38 @@ struct DownloadQueue {
 impl DownloadQueue {
     // Split a distant seek out of a queued range. Preserve the skipped prefix
     // for later cache completion without downloading any published bytes twice.
-    fn next(&mut self, minimum: usize) -> Option<Range> {
-        if let Some(pos) = self.priority {
-            if let Some(index) = self
-                .pending
+    fn next(&mut self, minimum: usize, cursor: Option<usize>) -> Option<Range> {
+        let demand = self.priority.and_then(|pos| {
+            self.pending
                 .iter()
                 .position(|r| r.start <= pos && pos < r.end())
-            {
-                let range = self.pending.remove(index)?;
-                self.priority = None;
-                if pos - range.start >= minimum {
-                    self.pending
-                        .push_back(Range::new(range.start, pos - range.start));
-                    return Some(Range::new(pos, range.end() - pos));
-                }
-                return Some(range);
-            }
+                .map(|index| (index, pos))
+        });
+        // After an explicit demand is satisfied, finish buffering the
+        // new position before returning to pre-seek reservations.
+        let selection = demand.or_else(|| {
+            let pos = cursor?;
+            self.pending
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.end() > pos)
+                .min_by_key(|(_, r)| r.start)
+                .map(|(index, _)| (index, pos))
+        });
+        let Some((index, pos)) = selection else {
+            return self.pending.pop_front();
+        };
+
+        let range = self.pending.remove(index)?;
+        if demand.is_some() {
+            self.priority = None;
         }
-        self.pending.pop_front()
+        if pos > range.start && pos - range.start >= minimum {
+            self.pending
+                .push_back(Range::new(range.start, pos - range.start));
+            return Some(Range::new(pos, range.end() - pos));
+        }
+        Some(range)
     }
 }
 
@@ -333,7 +347,12 @@ impl AudioFileFetch {
                     }
                 }
             }
-        } else if let Some(range) = self.queue.next(self.params.minimum_download_size) {
+        } else {
+            let cursor = (self.queue.pending.len() > 1 && self.shared.is_download_streaming())
+                .then(|| self.shared.read_position());
+            let Some(range) = self.queue.next(self.params.minimum_download_size, cursor) else {
+                return Ok(());
+            };
             // Construct the HTTP request only when it wins the slot.
             let streamer = self.session.spclient().stream_from_cdn(
                 &self.shared.cdn_url,
@@ -814,20 +833,39 @@ mod tests {
     }
 
     #[test]
+    fn demand_then_playback_then_backfill_keeps_all_reserved_bytes() {
+        let mut queue = DownloadQueue {
+            pending: VecDeque::from([
+                Range::new(0, 100),
+                Range::new(900, 100),
+                Range::new(300, 300),
+                Range::new(700, 100),
+            ]),
+            priority: Some(10),
+            ..Default::default()
+        };
+        for (start, length) in [(0, 100), (400, 200), (700, 100), (900, 100), (300, 100)] {
+            let range = queue.next(64, Some(400)).unwrap();
+            assert_eq!((range.start, range.length), (start, length));
+        }
+        assert!(queue.next(64, Some(400)).is_none());
+    }
+
+    #[test]
     fn seek_runs_before_backfill_and_preserves_the_unread_prefix() {
         let mut queue = DownloadQueue::default();
         queue.pending.push_back(Range::new(0, 64));
         queue.pending.push_back(Range::new(100, 400));
         queue.priority = Some(300);
         for (start, length) in [(300, 200), (0, 64), (100, 200)] {
-            let range = queue.next(64).unwrap();
+            let range = queue.next(64, None).unwrap();
             assert_eq!((range.start, range.length), (start, length));
         }
-        assert!(queue.next(64).is_none());
+        assert!(queue.next(64, None).is_none());
         queue.pending.push_back(Range::new(100, 400));
         queue.priority = Some(101);
-        assert_eq!(queue.next(64).unwrap().length, 400);
-        assert!(queue.next(64).is_none());
+        assert_eq!(queue.next(64, None).unwrap().length, 400);
+        assert!(queue.next(64, None).is_none());
     }
 
     #[tokio::test]
