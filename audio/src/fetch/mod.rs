@@ -566,6 +566,22 @@ impl AudioFile {
         Ok(AudioFile::Streaming(streaming.await?))
     }
 
+    /// Hint that the decoder will probe the end of a newly opened file.
+    /// Skip cache hits and short files where this overlaps the opening range.
+    pub fn prefetch_tail(&self, bytes: usize) {
+        let Self::Streaming(stream) = self else {
+            return;
+        };
+        let Some(start) = stream.shared.file_size.checked_sub(bytes) else {
+            return;
+        };
+        if bytes > 0 && start >= AudioFetchParams::get().minimum_download_size {
+            let _ = stream
+                .stream_loader_command_tx
+                .send(StreamLoaderCommand::Fetch(Range::new(start, bytes)));
+        }
+    }
+
     pub fn get_stream_loader_controller(&self) -> Result<StreamLoaderController, Error> {
         let controller = match self {
             AudioFile::Streaming(stream) => StreamLoaderController {
@@ -1147,6 +1163,24 @@ mod tests {
                 assert_eq!(&buf, b"cd");
             }
         }
+    }
+
+    #[test]
+    fn tail_hint_is_disjoint_from_the_opening_request() {
+        let file = NamedTempFile::new().unwrap();
+        let mut reader = stream(&file, 128_000);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        reader.stream_loader_command_tx = tx;
+        let audio = AudioFile::Streaming(reader);
+        for bytes in [0, 65_307, 128_001, usize::MAX] {
+            audio.prefetch_tail(bytes);
+        }
+        assert!(rx.try_recv().is_err());
+        audio.prefetch_tail(60_000);
+        let Ok(StreamLoaderCommand::Fetch(window)) = rx.try_recv() else {
+            panic!("missing tail request")
+        };
+        assert_eq!((window.start, window.end()), (68_000, 128_000));
     }
 
     #[test]

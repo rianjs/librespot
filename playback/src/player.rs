@@ -1207,6 +1207,7 @@ impl Drop for PendingStream {
 }
 
 struct PlayerTrackLoader {
+    probe_tail: bool,
     vorbis: VorbisPool,
     stream_tx: Option<oneshot::Sender<StreamLoaderController>>,
     session: Session,
@@ -1314,6 +1315,7 @@ impl PlayerTrackLoader {
         track_uri: SpotifyUri,
         start: StartPosition,
     ) -> Option<PlayerLoadedTrackData> {
+        let started = Instant::now();
         let track_id: SpotifyId = match (&track_uri).try_into() {
             Ok(id) => id,
             Err(_) => {
@@ -1394,7 +1396,21 @@ impl PlayerTrackLoader {
 
         let bytes_per_second = self.stream_data_rate(format)?;
 
-        let open = || AudioFile::open(&self.session, file_id, bytes_per_second);
+        let open = || async {
+            let file = AudioFile::open(&self.session, file_id, bytes_per_second).await?;
+            // The Ogg decoder probes one maximum-size page at EOF. On
+            // slower opens overlap that request with the prefix and key.
+            // Never wait for this threshold or speculate on preload hints.
+            if self.probe_tail
+                && !self.config.passthrough
+                && AudioFiles::is_ogg_vorbis(format)
+                && started.elapsed() >= Duration::from_millis(80)
+            {
+                // Fixed header, lacing values and payload.
+                file.prefetch_tail(27 + 255 + 255 * 255);
+            }
+            Ok::<_, Error>(file)
+        };
         let prepared =
             prepare_audio(open(), self.session.audio_key().request(track_id, file_id)).await;
         let (mut encrypted_file, key) = match prepared {
@@ -2983,6 +2999,10 @@ impl PlayerInternal {
         let (stream_tx, stream_rx) = oneshot::channel();
         let mut pending = PendingStream(Some(stream_rx));
         let mut loader = PlayerTrackLoader {
+            // Replacing a pending load is the strongest indication that
+            // another skip might arrive before the decoder needs its tail.
+            probe_tail: matches!(kind, LoadKind::Playback)
+                && !matches!(self.state, PlayerState::Loading { .. }),
             vorbis: self.vorbis.clone(),
             stream_tx: Some(stream_tx),
             session: self.session.clone(),
