@@ -802,11 +802,77 @@ struct PlayerLoadedTrackData {
     is_explicit: bool,
 }
 
+// The preparation worker owns the only decoder and cursor. The player can
+// change the starting position until the worker commits the seek result.
+#[derive(Clone)]
+struct StartPosition(Arc<std::sync::Mutex<PositionState>>);
+
+enum PositionState {
+    Pending(u32),
+    Seeking(u32, StreamLoaderController),
+    Fixed(u32),
+}
+
+impl StartPosition {
+    fn new(position_ms: u32) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(PositionState::Pending(
+            position_ms,
+        ))))
+    }
+
+    fn retarget(&self, position_ms: u32) -> bool {
+        let mut state = self.0.lock().unwrap();
+        match &*state {
+            PositionState::Fixed(target) => return *target == position_ms,
+            PositionState::Seeking(target, stream) => {
+                if *target == position_ms {
+                    return true;
+                }
+                stream.interrupt_reads(true);
+            }
+            PositionState::Pending(_) => (),
+        }
+        *state = PositionState::Pending(position_ms);
+        true
+    }
+
+    fn fix_position(&self) -> u32 {
+        let mut state = self.0.lock().unwrap();
+        let PositionState::Pending(target) = *state else {
+            unreachable!()
+        };
+        *state = PositionState::Fixed(target);
+        target
+    }
+
+    fn seek<T>(&self, stream: &StreamLoaderController, mut seek: impl FnMut(u32) -> T) -> T {
+        let mut state = self.0.lock().unwrap();
+        loop {
+            let PositionState::Pending(target) = *state else {
+                unreachable!()
+            };
+            *state = PositionState::Seeking(target, stream.clone());
+            drop(state);
+            let result = seek(target);
+            state = self.0.lock().unwrap();
+            // Even A -> B -> A must retry if the first read was interrupted.
+            if matches!(*state, PositionState::Seeking(..)) {
+                *state = PositionState::Fixed(target);
+                return result;
+            }
+            stream.interrupt_reads(false);
+        }
+    }
+}
+
+type TrackLoader = Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send>>;
+
 enum PlayerPreload {
     None,
     Loading {
         track_id: SpotifyUri,
-        loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send>>,
+        start: StartPosition,
+        loader: TrackLoader,
     },
     Ready {
         track_id: SpotifyUri,
@@ -822,8 +888,8 @@ enum PlayerState {
         track_id: SpotifyUri,
         play_request_id: u64,
         start_playback: bool,
-        reusable_position_ms: Option<u32>,
-        loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send>>,
+        start: Option<StartPosition>,
+        loader: TrackLoader,
     },
     Paused {
         track_id: SpotifyUri,
@@ -872,9 +938,9 @@ impl PlayerState {
             Self::Loading {
                 track_id,
                 loader,
-                reusable_position_ms,
+                start,
                 ..
-            } => track_id == uri && reusable_position_ms.is_some() && !loader.is_terminated(),
+            } => track_id == uri && start.is_some() && !loader.is_terminated(),
             Self::Stopped | Self::Invalid => false,
         }
     }
@@ -882,13 +948,17 @@ impl PlayerState {
     fn reuse_loading(&mut self, uri: &SpotifyUri, position: u32, request: u64, play: bool) -> bool {
         if let Self::Loading {
             track_id,
-            reusable_position_ms,
+            start,
             play_request_id,
             start_playback,
             loader,
         } = self
         {
-            if track_id == uri && *reusable_position_ms == Some(position) && !loader.is_terminated()
+            if track_id == uri
+                && !loader.is_terminated()
+                && start
+                    .as_ref()
+                    .is_some_and(|target| target.retarget(position))
             {
                 *play_request_id = request;
                 *start_playback = play;
@@ -1225,13 +1295,13 @@ impl PlayerTrackLoader {
     async fn load_track(
         &mut self,
         track_uri: SpotifyUri,
-        position_ms: u32,
+        start: StartPosition,
     ) -> Option<PlayerLoadedTrackData> {
         match track_uri {
             SpotifyUri::Track { .. } | SpotifyUri::Episode { .. } => {
-                self.load_remote_track(track_uri, position_ms).await
+                self.load_remote_track(track_uri, start).await
             }
-            SpotifyUri::Local { .. } => self.load_local_track(track_uri, position_ms).await,
+            SpotifyUri::Local { .. } => self.load_local_track(track_uri, start).await,
             _ => {
                 error!("Cannot handle load of track with URI: <{track_uri}>",);
                 None
@@ -1242,7 +1312,7 @@ impl PlayerTrackLoader {
     async fn load_remote_track(
         &mut self,
         track_uri: SpotifyUri,
-        position_ms: u32,
+        start: StartPosition,
     ) -> Option<PlayerLoadedTrackData> {
         let track_id: SpotifyId = match (&track_uri).try_into() {
             Ok(id) => id,
@@ -1441,28 +1511,28 @@ impl PlayerTrackLoader {
             };
 
             let duration_ms = audio_item.duration_ms;
-            // Don't try to seek past the track's duration.
-            // If the position is invalid just start from
-            // the beginning of the track.
-            let position_ms = if position_ms > duration_ms {
-                warn!(
-                    "Invalid start position of {position_ms} ms exceeds track's duration of {duration_ms} ms, starting track from the beginning"
-                );
-                0
-            } else {
-                position_ms
+            // Normalisation parsing may have moved the cursor even when
+            // starting from zero. Keep invalid starts at the beginning.
+            let mut seek = |position_ms| {
+                let position_ms = if position_ms > duration_ms {
+                    warn!(
+                        "Invalid start position of {position_ms} ms exceeds track's duration of {duration_ms} ms, starting track from the beginning"
+                    );
+                    0
+                } else {
+                    position_ms
+                };
+                decoder.seek(position_ms)
             };
-
-            // Ensure the starting position. Even when we want to play from the beginning,
-            // the cursor may have been moved by parsing normalisation data. This may not
-            // matter for playback (but won't hurt either), but may be useful for the
-            // passthrough decoder.
-            let stream_position_ms = match decoder.seek(position_ms) {
+            let result = if is_cached || self.config.passthrough {
+                seek(start.fix_position())
+            } else {
+                start.seek(&stream_loader_controller, seek)
+            };
+            let stream_position_ms = match result {
                 Ok(new_position_ms) => new_position_ms,
                 Err(e) => {
-                    error!(
-                        "PlayerTrackLoader::load_track error seeking to starting position {position_ms}: {e}"
-                    );
+                    error!("PlayerTrackLoader::load_track error seeking to starting position: {e}");
                     return None;
                 }
             };
@@ -1487,7 +1557,7 @@ impl PlayerTrackLoader {
     async fn load_local_track(
         &self,
         track_uri: SpotifyUri,
-        position_ms: u32,
+        start: StartPosition,
     ) -> Option<PlayerLoadedTrackData> {
         info!("Loading local file with Spotify URI <{}>", track_uri);
 
@@ -1532,6 +1602,7 @@ impl PlayerTrackLoader {
 
         let local_file_metadata = decoder.local_file_metadata().unwrap_or_default();
 
+        let position_ms = start.fix_position();
         let stream_position_ms = match decoder.seek(position_ms) {
             Ok(new_position_ms) => new_position_ms,
             Err(e) => {
@@ -1766,6 +1837,7 @@ impl PlayerInternal {
             if let PlayerPreload::Loading {
                 ref mut loader,
                 ref track_id,
+                ..
             } = self.preload
             {
                 let track_id = track_id.clone();
@@ -2595,7 +2667,7 @@ impl PlayerInternal {
             position_ms,
         });
 
-        // The command and its request ID are new, but preparation is identical.
+        // Preserve the selection event even if the worker can be reused.
         if self
             .state
             .reuse_loading(&track_id, position_ms, play_request_id, play)
@@ -2604,40 +2676,21 @@ impl PlayerInternal {
             return Ok(());
         }
 
-        // Try to extract a pending loader from the preloading mechanism
-        let loader = if let PlayerPreload::Loading {
-            track_id: loaded_track_id,
-            ..
-        } = &self.preload
-        {
-            if (track_id == *loaded_track_id) && (position_ms == 0) {
-                let mut preload = PlayerPreload::None;
-                std::mem::swap(&mut preload, &mut self.preload);
-                if let PlayerPreload::Loading { loader, .. } = preload {
-                    Some(loader)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
+        let (loader, start) = match mem::replace(&mut self.preload, PlayerPreload::None) {
+            PlayerPreload::Loading {
+                track_id: pending,
+                start,
+                loader,
+            } if pending == track_id && start.retarget(position_ms) => (loader, start),
+            _ => self.load_track(track_id.clone(), position_ms, LoadKind::Playback),
         };
-
-        self.preload = PlayerPreload::None;
-
-        // If we don't have a loader yet, create one from scratch.
-        let loader = loader.unwrap_or_else(|| {
-            Box::pin(self.load_track(track_id.clone(), position_ms, LoadKind::Playback))
-        });
 
         // Set ourselves to a loading state.
         self.state = PlayerState::Loading {
             track_id,
             play_request_id,
             start_playback: play,
-            reusable_position_ms: Some(position_ms),
+            start: Some(start),
             loader,
         };
 
@@ -2660,10 +2713,11 @@ impl PlayerInternal {
         }
 
         if !self.state.covers_preload(&track_id) {
-            let loader = self.load_track(track_id.clone(), 0, LoadKind::Preload);
+            let (loader, start) = self.load_track(track_id.clone(), 0, LoadKind::Preload);
             self.preload = PlayerPreload::Loading {
                 track_id,
-                loader: Box::pin(loader),
+                start,
+                loader,
             }
         }
     }
@@ -2682,10 +2736,7 @@ impl PlayerInternal {
             self.sink.discard_pending();
         }
 
-        // When we are still loading, the user may immediately ask to
-        // seek to another position yet the decoder won't be ready for
-        // that. In this case just restart the loading process but
-        // with the requested position.
+        // Retarget pending preparation if possible, otherwise replace it.
         if let PlayerState::Loading {
             ref track_id,
             play_request_id,
@@ -2810,12 +2861,8 @@ impl PlayerInternal {
             PlayerCommand::SetSession(session) => {
                 // Never promote work started with the previous credentials.
                 self.preload = PlayerPreload::None;
-                if let PlayerState::Loading {
-                    reusable_position_ms,
-                    ..
-                } = &mut self.state
-                {
-                    *reusable_position_ms = None;
+                if let PlayerState::Loading { start, .. } = &mut self.state {
+                    *start = None;
                 }
                 self.session = session;
             }
@@ -2918,7 +2965,7 @@ impl PlayerInternal {
         spotify_uri: SpotifyUri,
         position_ms: u32,
         kind: LoadKind,
-    ) -> impl FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send + 'static {
+    ) -> (TrackLoader, StartPosition) {
         let (stream_tx, stream_rx) = oneshot::channel();
         let mut pending = PendingStream(Some(stream_rx));
         let mut loader = PlayerTrackLoader {
@@ -2929,15 +2976,18 @@ impl PlayerInternal {
             local_file_lookup: self.local_file_lookup.clone(),
         };
 
+        let start = StartPosition::new(position_ms);
+        let target = start.clone();
         let result = self.preparation.submit(kind, move || async move {
-            loader.load_track(spotify_uri, position_ms).await
+            loader.load_track(spotify_uri, target).await
         });
-        async move {
+        let future = async move {
             let data = result.await?;
             pending.handoff();
             Ok(data)
         }
-        .fuse()
+        .fuse();
+        (Box::pin(future), start)
     }
 
     fn preload_data_before_playback(&mut self) -> PlayerResult {
@@ -3159,6 +3209,54 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn changing_a_start_keeps_only_the_latest_seek_and_seals_the_result() {
+        let start = StartPosition::new(0);
+        let stream = StreamLoaderController::from_local_file(100);
+        assert!(start.retarget(10));
+        let mut attempts = Vec::new();
+        let result = start.seek(&stream, |target| {
+            attempts.push(target);
+            match attempts.len() {
+                1 => {
+                    assert!(start.retarget(20));
+                    assert!(start.retarget(30));
+                    Err("interrupted")
+                }
+                2 => {
+                    // An interrupted seek can also return a stale success.
+                    assert!(start.retarget(40));
+                    assert!(start.retarget(30));
+                    Ok(0)
+                }
+                _ => {
+                    assert!(start.retarget(target));
+                    Ok(target)
+                }
+            }
+        });
+        assert_eq!(attempts, [10, 30, 30]);
+        assert_eq!(result, Ok(30));
+        assert!(start.retarget(30));
+        assert!(!start.retarget(40));
+    }
+
+    #[test]
+    fn start_position_does_not_hide_real_seek_errors_or_retarget_local_reads() {
+        let start = StartPosition::new(123);
+        let stream = StreamLoaderController::from_local_file(100);
+        assert_eq!(
+            start.seek(&stream, |_| Err::<(), _>("bad media")),
+            Err("bad media")
+        );
+        assert!(!start.retarget(456));
+
+        let local = StartPosition::new(123);
+        assert!(local.retarget(456));
+        assert_eq!(local.fix_position(), 456);
+        assert!(!local.retarget(789));
+    }
+
     #[tokio::test]
     async fn seeking_while_opening_does_not_announce_another_selection() {
         struct SilentSink;
@@ -3221,13 +3319,13 @@ mod tests {
             track_id: uri.clone(),
             play_request_id: 1,
             start_playback: false,
-            reusable_position_ms: Some(42),
+            start: Some(StartPosition::new(42)),
             loader: Box::pin(async { Err(()) }.fuse()),
         };
         assert!(state.covers_preload(&uri));
         assert!(!state.covers_preload(&other));
         assert!(!state.reuse_loading(&other, 42, 2, true));
-        assert!(!state.reuse_loading(&uri, 0, 2, true));
+        assert!(state.reuse_loading(&uri, 0, 2, true));
         assert!(state.reuse_loading(&uri, 42, 3, true));
         let PlayerState::Loading {
             play_request_id: 3,
