@@ -138,56 +138,45 @@ impl FsSizeLimiter {
         Ok((access_time, size))
     }
 
-    /// Recursively search a directory for files and add them to the `limiter` struct.
-    fn init_dir(limiter: &mut SizeLimiter, path: &Path) {
-        let list_dir = match fs::read_dir(path) {
-            Ok(list_dir) => list_dir,
-            Err(e) => {
-                warn!("Could not read directory {path:?} in cache dir: {e}");
-                return;
-            }
-        };
-
-        for entry in list_dir {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => {
-                    warn!("Could not directory {path:?} in cache dir: {e}");
-                    return;
+    // A caller requesting an inventory needs a complete scan, without following links.
+    // The legacy constructor still tolerates unreadable entries.
+    fn init_dir(
+        limiter: &mut SizeLimiter,
+        path: &Path,
+        inventory: &mut Option<&mut dyn FnMut(&Path)>,
+    ) -> io::Result<()> {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let path = entry.path();
+            let mut load = || -> io::Result<()> {
+                let kind = entry.file_type()?;
+                if kind.is_symlink() && inventory.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "symlink in audio cache",
+                    ));
                 }
-            };
-
-            match entry.file_type() {
-                Ok(file_type) if file_type.is_dir() || file_type.is_symlink() => {
-                    Self::init_dir(limiter, &entry.path())
-                }
-                Ok(file_type) if file_type.is_file() => {
-                    let path = entry.path();
-                    match Self::get_metadata(&path) {
-                        Ok((access_time, size)) => {
-                            limiter.add(&path, size, access_time);
-                        }
-                        Err(e) => {
-                            warn!("Could not read file {path:?} in cache dir: {e}")
-                        }
+                if kind.is_dir() || kind.is_symlink() {
+                    Self::init_dir(limiter, &path, inventory)?;
+                } else if kind.is_file() {
+                    let (access_time, size) = Self::get_metadata(&path)?;
+                    limiter.add(&path, size, access_time);
+                    if let Some(visit) = inventory {
+                        visit(&path);
                     }
+                } else {
+                    warn!("Unsupported file type in cache: {path:?}");
                 }
-                Ok(ft) => {
-                    warn!(
-                        "File {:?} in cache dir has unsupported type {:?}",
-                        entry.path(),
-                        ft
-                    )
-                }
-                Err(e) => {
-                    warn!(
-                        "Could not get type of file {:?} in cache dir: {}",
-                        entry.path(),
-                        e
-                    )
-                }
+                Ok(())
             };
+            if let Err(e) = load() {
+                if inventory.is_some() {
+                    return Err(e);
+                }
+                warn!("Could not index {path:?} in cache: {e}");
+            }
         }
+        Ok(())
     }
 
     fn add(&self, file: &Path, size: u64) {
@@ -246,10 +235,19 @@ impl FsSizeLimiter {
         Self::prune_internal(|| self.limiter.lock().expect(CACHE_LIMITER_POISON_MSG).pop())
     }
 
-    fn new(path: &Path, limit: u64) -> Result<Self, Error> {
+    fn new(
+        path: &Path,
+        limit: u64,
+        mut inventory: Option<&mut dyn FnMut(&Path)>,
+    ) -> Result<Self, Error> {
         let mut limiter = SizeLimiter::new(limit);
 
-        Self::init_dir(&mut limiter, path);
+        if let Err(e) = Self::init_dir(&mut limiter, path, &mut inventory) {
+            if inventory.is_some() {
+                return Err(e.into());
+            }
+            warn!("Could not index audio cache {path:?}: {e}");
+        }
         Self::prune_internal(|| limiter.pop())?;
 
         Ok(Self {
@@ -294,7 +292,7 @@ impl Cache {
             fs::create_dir_all(location)?;
 
             if let Some(limit) = size_limit {
-                let limiter = FsSizeLimiter::new(location.as_ref(), limit)?;
+                let limiter = FsSizeLimiter::new(location.as_ref(), limit, None)?;
                 size_limiter = Some(Arc::new(limiter));
             }
         }
@@ -309,6 +307,28 @@ impl Cache {
         };
 
         Ok(cache)
+    }
+
+    /// Open a bounded audio-only cache, visiting regular files before eviction.
+    /// Reject symlinks and scan errors before pruning. Discard the inventory on error.
+    pub fn new_audio_with_inventory(
+        path: &Path,
+        limit: u64,
+        mut visit: impl FnMut(&Path),
+    ) -> Result<Self, Error> {
+        fs::create_dir_all(path)?;
+        if fs::symlink_metadata(path)?.is_symlink() {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "audio cache is a symlink").into(),
+            );
+        }
+        let limiter = FsSizeLimiter::new(path, limit, Some(&mut visit))?;
+        Ok(Self {
+            credentials_location: None,
+            volume_location: None,
+            audio_location: Some(path.to_owned()),
+            size_limiter: Some(Arc::new(limiter)),
+        })
     }
 
     pub fn credentials(&self) -> Option<Credentials> {
@@ -509,6 +529,30 @@ mod test {
         assert!(path.exists());
         let limiter = cache.size_limiter.as_ref().unwrap().limiter.lock().unwrap();
         assert_eq!(limiter.in_use, 6);
+    }
+
+    #[test]
+    fn inventory_precedes_eviction() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("ab");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("entry");
+        fs::write(&path, b"cached").unwrap();
+        let mut found = Vec::new();
+        Cache::new_audio_with_inventory(root.path(), 1, |p| found.push(p.to_owned())).unwrap();
+        assert_eq!(found, std::slice::from_ref(&path));
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inventory_rejects_links_before_any_eviction() {
+        let root = tempfile::tempdir().unwrap();
+        let entry = root.path().join("original");
+        fs::write(&entry, b"cached").unwrap();
+        std::os::unix::fs::symlink(&entry, root.path().join("link")).unwrap();
+        assert!(Cache::new_audio_with_inventory(root.path(), 1, |_| {}).is_err());
+        assert!(entry.exists());
     }
 
     fn ordered_time(v: u64) -> SystemTime {
