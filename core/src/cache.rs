@@ -65,13 +65,13 @@ impl SizeLimiter {
     ///
     /// The entry is removed from the data structure, but the caller is responsible
     /// to delete the file in the file system.
-    fn pop(&mut self) -> Option<PathBuf> {
+    fn pop_entry(&mut self) -> Option<(PathBuf, SystemTime, u64)> {
         if !self.exceeds_limit() {
             return None;
         }
-        let (path, (_, size)) = self.queue.pop()?;
+        let (path, (Reverse(accessed), size)) = self.queue.pop()?;
         self.in_use -= size;
-        Some(path)
+        Some((path, accessed, size))
     }
 
     /// Updates the timestamp of an existing element. Returns `true` if the item did exist.
@@ -180,39 +180,43 @@ impl FsSizeLimiter {
             .remove(file)
     }
 
-    fn prune_internal<F: FnMut() -> Option<PathBuf>>(mut pop: F) -> Result<(), Error> {
-        let mut first = true;
+    fn prune(&self) -> Result<(), Error> {
         let mut count = 0;
+        let mut failed = Vec::new();
         let mut last_error = None;
-
-        while let Some(file) = pop() {
-            if first {
-                debug!("Cache dir exceeds limit, removing least recently used files.");
-                first = false;
-            }
-
-            let res = fs::remove_file(&file);
-            if let Err(e) = res {
-                warn!("Could not remove file {file:?} from cache dir: {e}");
-                last_error = Some(e);
-            } else {
-                count += 1;
+        loop {
+            // Drop the index guard before filesystem I/O so hits can still touch.
+            let entry = self
+                .limiter
+                .lock()
+                .expect(CACHE_LIMITER_POISON_MSG)
+                .pop_entry();
+            let Some((path, accessed, size)) = entry else {
+                break;
+            };
+            match fs::remove_file(&path) {
+                Ok(()) => count += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => {
+                    warn!("Could not remove file {path:?} from cache dir: {e}");
+                    failed.push((path, accessed, size));
+                    last_error = Some(e);
+                }
             }
         }
-
         if count > 0 {
             info!("Removed {count} cache files.");
         }
-
         if let Some(err) = last_error {
-            Err(err.into())
-        } else {
-            Ok(())
+            // Retry on the next save. Reinserting during the loop would
+            // repeatedly select the same locked file.
+            let mut limiter = self.limiter.lock().expect(CACHE_LIMITER_POISON_MSG);
+            for (path, accessed, size) in failed {
+                limiter.add(&path, size, accessed);
+            }
+            return Err(err.into());
         }
-    }
-
-    fn prune(&self) -> Result<(), Error> {
-        Self::prune_internal(|| self.limiter.lock().expect(CACHE_LIMITER_POISON_MSG).pop())
+        Ok(())
     }
 
     fn new(
@@ -228,12 +232,12 @@ impl FsSizeLimiter {
             }
             warn!("Could not index audio cache {path:?}: {e}");
         }
-        Self::prune_internal(|| limiter.pop())?;
-
-        Ok(Self {
+        let cache = Self {
             mutation: Mutex::new(()),
             limiter: Mutex::new(limiter),
-        })
+        };
+        cache.prune()?;
+        Ok(cache)
     }
 }
 
@@ -467,12 +471,13 @@ impl Cache {
         let path = self.file_path(file).ok_or(CacheError::Path)?;
 
         let _guard = self.mutation_guard();
-        fs::remove_file(&path)?;
-        if let Some(limiter) = self.size_limiter.as_deref() {
-            limiter.remove(&path);
+        let result = fs::remove_file(&path);
+        if result.is_ok() || matches!(&result, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            if let Some(limiter) = self.size_limiter.as_deref() {
+                limiter.remove(&path);
+            }
         }
-
-        Ok(())
+        result.map_err(Into::into)
     }
 }
 
@@ -556,6 +561,49 @@ mod test {
     }
 
     #[test]
+    fn missing_files_release_their_budget_and_failed_evictions_can_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::new_audio_with_inventory(root.path(), 4, |_| {}).unwrap();
+        let a = FileId([1; 20]);
+        let b = FileId([2; 20]);
+        let path = cache.save_file(a, &mut &b"aaaa"[..]).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(cache.remove_file(a).unwrap_err().kind, ErrorKind::NotFound);
+        let limiter = cache.size_limiter.as_ref().unwrap();
+        assert_eq!(limiter.limiter.lock().unwrap().in_use, 0);
+
+        cache.save_file(a, &mut &b"aaaa"[..]).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap(); // A path that cannot be unlinked as a file.
+        assert!(
+            limiter
+                .limiter
+                .lock()
+                .unwrap()
+                .update(&path, SystemTime::UNIX_EPOCH)
+        );
+        assert!(cache.save_file(b, &mut &b"bbbb"[..]).is_err());
+        assert_eq!(limiter.limiter.lock().unwrap().in_use, 8);
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"aaaa").unwrap();
+        limiter.prune().unwrap();
+        assert!(!path.exists());
+        assert_eq!(limiter.limiter.lock().unwrap().in_use, 4);
+
+        let old = cache.file_path(b).unwrap();
+        assert!(
+            limiter
+                .limiter
+                .lock()
+                .unwrap()
+                .update(&old, SystemTime::UNIX_EPOCH)
+        );
+        fs::remove_file(old).unwrap();
+        cache.save_file(a, &mut &b"aaaa"[..]).unwrap();
+        assert!(path.is_file());
+    }
+
+    #[test]
     fn inventory_precedes_eviction() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("ab");
@@ -577,6 +625,12 @@ mod test {
         std::os::unix::fs::symlink(&entry, root.path().join("link")).unwrap();
         assert!(Cache::new_audio_with_inventory(root.path(), 1, |_| {}).is_err());
         assert!(entry.exists());
+    }
+
+    impl SizeLimiter {
+        fn pop(&mut self) -> Option<PathBuf> {
+            self.pop_entry().map(|entry| entry.0)
+        }
     }
 
     fn ordered_time(v: u64) -> SystemTime {
