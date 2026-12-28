@@ -326,6 +326,27 @@ impl StreamLoaderController {
         }
     }
 
+    /// A buffered Ogg page can play for a while before the next Read.
+    /// On slow links start fetching during that interval, only once the
+    /// user selects the track. On fast links avoid an extra request for
+    /// tracks the user immediately skips.
+    pub fn prime_playback(&self) {
+        let Some(shared) = &self.stream_shared else {
+            return;
+        };
+        let params = AudioFetchParams::get();
+        let measured = shared.ping_time_ms.load(Ordering::Acquire);
+        if measured == 0 {
+            return;
+        }
+        let runway = params.prefetch_threshold_factor * measured as f32 / 1000.0;
+        if runway >= params.read_ahead_before_playback.as_secs_f32() {
+            let bytes =
+                params.read_ahead_during_playback.as_secs_f32() * shared.bytes_per_second as f32;
+            let _ = self.fetch_next_and_wait(bytes as usize, 0);
+        }
+    }
+
     /// Local files and cache hits never wait on the download scheduler.
     pub fn has_download(&self) -> bool {
         self.stream_shared.is_some()
@@ -1056,6 +1077,25 @@ mod tests {
                 assert_eq!(&buf, b"cd");
             }
         }
+    }
+
+    #[test]
+    fn only_prime_selected_streams_when_latency_consumes_the_startup_buffer() {
+        let mut reader = stream(&NamedTempFile::new().unwrap(), 600_000);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        reader.stream_loader_command_tx = tx;
+        let shared = reader.shared.clone();
+        shared.download_status.lock().unwrap().requested = RangeSet::new();
+        let ctl = AudioFile::Streaming(reader)
+            .get_stream_loader_controller()
+            .unwrap();
+        ctl.prime_playback();
+        shared.set_ping_time(Duration::from_millis(35));
+        ctl.prime_playback();
+        assert!(rx.try_recv().is_err());
+        shared.set_ping_time(Duration::from_millis(300));
+        ctl.prime_playback();
+        assert!(matches!(rx.try_recv(), Ok(StreamLoaderCommand::Fetch(_))));
     }
 
     #[test]

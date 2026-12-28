@@ -2068,10 +2068,12 @@ impl PlayerInternal {
                 ref track_id,
                 play_request_id,
                 stream_position_ms,
+                ref stream_loader_controller,
                 ..
             } => {
                 let track_id = track_id.clone();
 
+                stream_loader_controller.prime_playback();
                 self.state.paused_to_playing();
                 self.send_event(PlayerEvent::Playing {
                     track_id,
@@ -2287,6 +2289,7 @@ impl PlayerInternal {
             NormalisationData::get_factor(&config, loaded_track.normalisation_data);
 
         if start_playback {
+            loaded_track.stream_loader_controller.prime_playback();
             self.ensure_sink_running();
             self.send_event(PlayerEvent::Playing {
                 track_id: track_id.clone(),
