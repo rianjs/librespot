@@ -2384,10 +2384,13 @@ impl PlayerInternal {
         play: bool,
         position_ms: u32,
     ) -> PlayerResult {
-        let play_request_id =
-            play_request_id_option.unwrap_or(self.play_request_id_generator.get());
-
-        self.send_event(PlayerEvent::PlayRequestIdChanged { play_request_id });
+        let play_request_id = play_request_id_option.unwrap_or_else(|| {
+            // A seek while loading continues the same selection. Re-announcing
+            // its ID could consume the next queued selection in FIFO clients.
+            let play_request_id = self.play_request_id_generator.get();
+            self.send_event(PlayerEvent::PlayRequestIdChanged { play_request_id });
+            play_request_id
+        });
 
         // Consumers match request IDs to intents in FIFO order, even when
         // they have already replaced this selection. Skip only the work.
@@ -3155,6 +3158,60 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn seeking_while_opening_does_not_announce_another_selection() {
+        struct SilentSink;
+        impl Sink for SilentSink {
+            fn write(
+                &mut self,
+                _: AudioPacket,
+                _: &mut Converter,
+            ) -> crate::audio_backend::SinkResult<()> {
+                panic!("missing local files cannot play")
+            }
+        }
+
+        // Queue both commands before the player polls the loader. The local
+        // URI needs neither a network connection nor a fixture on disk.
+        let (ready, wait) = std::sync::mpsc::channel();
+        let player = Player::new(
+            PlayerConfig::default(),
+            Session::new(Default::default(), None),
+            Box::new(crate::mixer::NoOpVolume),
+            move || {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Box::new(SilentSink)
+            },
+        );
+        let mut events = player.get_player_event_channel();
+        let uri = SpotifyUri::from_uri("spotify:local:artist:album:missing:100").unwrap();
+        player.load_replacing(uri.clone(), true, 0);
+        player.seek_latest(1234);
+        player.load(uri, false, 0);
+        ready.send(()).unwrap();
+
+        let mut ids = Vec::new();
+        let mut loads = Vec::new();
+        while loads.len() < 3 {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event {
+                PlayerEvent::PlayRequestIdChanged { play_request_id } => ids.push(play_request_id),
+                PlayerEvent::Loading {
+                    play_request_id,
+                    position_ms,
+                    ..
+                } => loads.push((play_request_id, position_ms)),
+                _ => (),
+            }
+        }
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(loads, [(ids[0], 0), (ids[0], 1234), (ids[1], 0)]);
+    }
 
     #[test]
     fn repeated_selection_keeps_live_preparation_but_updates_the_intent() {
