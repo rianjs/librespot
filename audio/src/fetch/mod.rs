@@ -326,7 +326,12 @@ impl StreamLoaderController {
         }
     }
 
-    /// Interrupt decoder waits during a superseded seek. The player clears
+    /// Local files and cache hits never wait on the download scheduler.
+    pub fn has_download(&self) -> bool {
+        self.stream_shared.is_some()
+    }
+
+    /// Interrupt decoder waits during a superseded read. The player clears
     /// this before reusing the same stream. Keep completed ranges and permit
     /// downloads to continue until the next position is known.
     pub fn interrupt_reads(&self, interrupted: bool) {

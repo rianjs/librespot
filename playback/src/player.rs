@@ -51,7 +51,7 @@ pub type PlayerResult = Result<(), Error>;
 pub struct Player {
     commands: Option<mpsc::UnboundedSender<PlayerCommand>>,
     thread_handle: Option<thread::JoinHandle<()>>,
-    last_seek: std::sync::Mutex<Option<Arc<Scrub>>>,
+    reads: Arc<std::sync::Mutex<PendingReads>>,
 }
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
@@ -70,6 +70,7 @@ enum SinkStop {
 pub type SinkEventCallback = Box<dyn Fn(SinkStatus) + Send>;
 
 struct PlayerInternal {
+    reads: Arc<std::sync::Mutex<PendingReads>>,
     session: Session,
     config: PlayerConfig,
     commands: mpsc::UnboundedReceiver<PlayerCommand>,
@@ -103,7 +104,28 @@ struct PlayerInternal {
 
 static PLAYER_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-// Only adjacent interactive seeks may supersede one another. Ordinary
+// The command sender and the decoder register under the same lock. Never
+// hold this lock during network I/O or on the output callback.
+#[derive(Default)]
+struct PendingReads {
+    last_seek: Option<Arc<Scrub>>,
+    packet: Option<StreamLoaderController>,
+    interrupted: bool,
+}
+
+impl PendingReads {
+    fn interrupt(&mut self) {
+        if let Some(seek) = &self.last_seek {
+            seek.cancel();
+        }
+        if let Some(stream) = self.packet.take() {
+            self.interrupted = true;
+            stream.interrupt_reads(true);
+        }
+    }
+}
+
+// Only consecutive interactive seeks may supersede one another. Ordinary
 // seeks, transport commands and automatic advances retain FIFO semantics.
 #[derive(Default)]
 struct Scrub {
@@ -524,6 +546,8 @@ impl Player {
             }
         }
 
+        let reads = Arc::new(std::sync::Mutex::new(PendingReads::default()));
+        let decoder_reads = reads.clone();
         let handle = thread::spawn(move || {
             let player_id = PLAYER_COUNTER.fetch_add(1, Ordering::AcqRel);
             debug!("new Player [{player_id}]");
@@ -538,6 +562,7 @@ impl Player {
                 create_local_file_lookup(config.local_file_directories.as_slice());
 
             let internal = PlayerInternal {
+                reads: decoder_reads,
                 session,
                 config,
                 commands: cmd_rx,
@@ -577,7 +602,7 @@ impl Player {
         });
 
         Arc::new(Self {
-            last_seek: Default::default(),
+            reads,
             commands: Some(cmd_tx),
             thread_handle: Some(handle),
         })
@@ -592,7 +617,7 @@ impl Player {
 
     fn command(&self, cmd: PlayerCommand) {
         if let Some(commands) = self.commands.as_ref() {
-            let mut previous = self.last_seek.lock().unwrap();
+            let mut reads = self.reads.lock().unwrap();
             let hint = matches!(cmd, PlayerCommand::Preload { .. });
             let next = match &cmd {
                 PlayerCommand::Scrub(_, seek) => Some(seek.clone()),
@@ -611,14 +636,13 @@ impl Player {
             if let Err(e) = commands.send(cmd) {
                 error!("Player Commands Error: {e}");
             } else if supersedes {
-                if let Some(seek) = previous.as_ref() {
-                    seek.cancel();
-                }
+                reads.interrupt();
             }
             // A predictive hint changes no transport state. A subsequent
             // click can still interrupt the seek that precedes the hint.
             if !hint {
-                *previous = next;
+                reads.last_seek = next;
+                reads.packet = None;
             }
         }
     }
@@ -754,6 +778,7 @@ impl Drop for Player {
     fn drop(&mut self) {
         debug!("Shutting down player thread ...");
         self.commands = None;
+        self.reads.lock().unwrap().interrupt();
         if let Some(handle) = self.thread_handle.take() {
             if let Err(e) = handle.join() {
                 error!("Player thread Error: {e:?}");
@@ -1753,11 +1778,37 @@ impl PlayerInternal {
                     normalisation_factor,
                     ref mut stream_position_ms,
                     ref mut reported_nominal_start_time,
+                    ref stream_loader_controller,
                     ..
                 } = player.state
                 {
+                    // Register only remote reads. Cache hits and local files
+                    // keep the lock-free decoder path.
+                    let remote = stream_loader_controller.has_download();
+                    if remote {
+                        let mut reads = player.reads.lock().unwrap();
+                        if !player.commands.is_empty()
+                            || player.commands.is_closed()
+                            || next.is_some()
+                        {
+                            continue;
+                        }
+                        reads.last_seek = None;
+                        reads.packet = Some(stream_loader_controller.clone());
+                    }
+                    let result = decoder.next_packet_with_buffer(&mut player.packet_buffer);
+                    if remote {
+                        let mut reads = player.reads.lock().unwrap();
+                        reads.packet = None;
+                        if mem::take(&mut reads.interrupted) {
+                            stream_loader_controller.interrupt_reads(false);
+                            // A replacement is queued. Neither a partial packet
+                            // nor an interrupted read is an end-of-track event.
+                            continue;
+                        }
+                    }
                     let track_id = track_id.clone();
-                    match decoder.next_packet_with_buffer(&mut player.packet_buffer) {
+                    match result {
                         Ok(result) => {
                             if let Some((ref packet_position, ref packet)) = result {
                                 let new_stream_position_ms = packet_position.position_ms;
@@ -3289,7 +3340,7 @@ mod tests {
     fn interactive_seeks_cross_hints_but_respect_transport_barriers() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let player = Player {
-            last_seek: Default::default(),
+            reads: Default::default(),
             commands: Some(tx),
             thread_handle: None,
         };
@@ -3312,10 +3363,36 @@ mod tests {
     }
 
     #[test]
+    fn stalled_packets_follow_transport_order() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let player = Player {
+            reads: Default::default(),
+            commands: Some(tx),
+            thread_handle: None,
+        };
+        let uri = SpotifyUri::from_uri("spotify:track:0000000000000000000001").unwrap();
+        let register = || {
+            player.reads.lock().unwrap().packet = Some(StreamLoaderController::from_local_file(16));
+        };
+        register();
+        player.preload(uri.clone());
+        assert!(!player.reads.lock().unwrap().interrupted);
+        player.load_replacing(uri.clone(), true, 0);
+        assert!(mem::take(&mut player.reads.lock().unwrap().interrupted));
+        register();
+        player.pause();
+        player.seek_latest(1);
+        assert!(!player.reads.lock().unwrap().interrupted);
+        register();
+        player.seek_latest(2);
+        assert!(player.reads.lock().unwrap().interrupted);
+    }
+
+    #[test]
     fn only_explicit_replacement_discards_the_output_tail() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let player = Player {
-            last_seek: Default::default(),
+            reads: Default::default(),
             commands: Some(tx),
             thread_handle: None,
         };
