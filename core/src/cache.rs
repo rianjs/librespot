@@ -91,6 +91,9 @@ impl SizeLimiter {
 }
 
 struct FsSizeLimiter {
+    // Order on-disk changes with accounting, including eviction of a path
+    // that another worker is replacing. Cache hits only need the index lock.
+    mutation: Mutex<()>,
     limiter: Mutex<SizeLimiter>,
 }
 
@@ -228,6 +231,7 @@ impl FsSizeLimiter {
         Self::prune_internal(|| limiter.pop())?;
 
         Ok(Self {
+            mutation: Mutex::new(()),
             limiter: Mutex::new(limiter),
         })
     }
@@ -415,6 +419,12 @@ impl Cache {
         Ok(path)
     }
 
+    fn mutation_guard(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.size_limiter
+            .as_ref()
+            .map(|limiter| limiter.mutation.lock().expect(CACHE_LIMITER_POISON_MSG))
+    }
+
     fn published(&self, path: PathBuf, size: u64) -> Result<PathBuf, Error> {
         if let Some(limiter) = self.size_limiter.as_deref() {
             limiter.add(&path, size);
@@ -427,9 +437,11 @@ impl Cache {
     pub fn save_download(&self, file: FileId, download: NamedTempFile) -> Result<PathBuf, Error> {
         let path = self.destination(file)?;
         let size = download.as_file().metadata()?.len();
+        let guard = self.mutation_guard();
         match download.persist(&path) {
             Ok(_) => self.published(path, size),
             Err(mut err) => {
+                drop(guard);
                 // Cross-device moves and some open-file sharing modes prevent renaming.
                 debug!(
                     "Cannot move download into cache, staging a copy: {}",
@@ -446,6 +458,7 @@ impl Cache {
         let path = self.destination(file)?;
         let mut staged = NamedTempFile::new_in(path.parent().ok_or(CacheError::Path)?)?;
         let size = io::copy(contents, &mut staged)?;
+        let _guard = self.mutation_guard();
         staged.persist(&path).map_err(|e| e.error)?;
         self.published(path, size)
     }
@@ -453,6 +466,7 @@ impl Cache {
     pub fn remove_file(&self, file: FileId) -> Result<(), Error> {
         let path = self.file_path(file).ok_or(CacheError::Path)?;
 
+        let _guard = self.mutation_guard();
         fs::remove_file(&path)?;
         if let Some(limiter) = self.size_limiter.as_deref() {
             limiter.remove(&path);
@@ -506,6 +520,39 @@ mod test {
         assert!(path.exists());
         let limiter = cache.size_limiter.as_ref().unwrap().limiter.lock().unwrap();
         assert_eq!(limiter.in_use, 6);
+    }
+
+    #[test]
+    fn concurrent_replacement_and_eviction_keep_accounting_in_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::new_audio_with_inventory(root.path(), 4000, |_| {}).unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let cache = cache.clone();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for round in 0..16 {
+                        let id = FileId([((worker + round) % 4) as u8; 20]);
+                        cache
+                            .save_file(id, &mut &vec![0; 1000 + worker * 100 + round][..])
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let limiter = cache.size_limiter.as_ref().unwrap().limiter.lock().unwrap();
+        let mut actual = 0;
+        for key in 0..4 {
+            let path = cache.file_path(FileId([key; 20])).unwrap();
+            let indexed = limiter.queue.get_priority(&path).map(|(_, bytes)| *bytes);
+            let disk = fs::metadata(path).ok().map(|m| m.len());
+            assert_eq!(indexed, disk);
+            actual += disk.unwrap_or(0);
+        }
+        assert_eq!(limiter.in_use, actual);
+        assert!(actual <= 4000);
     }
 
     #[test]
