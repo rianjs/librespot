@@ -1431,9 +1431,6 @@ impl PlayerTrackLoader {
                 }
             };
 
-            // Ensure streaming mode now that we are ready to play from the requested position.
-            stream_loader_controller.set_stream_mode();
-
             let is_explicit = audio_item.is_explicit;
 
             info!("<{}> ({} ms) loaded", audio_item.name, duration_ms);
@@ -2269,6 +2266,9 @@ impl PlayerInternal {
         loaded_track: PlayerLoadedTrackData,
         start_playback: bool,
     ) {
+        // A preload can sit unused for minutes. Keep its probe ranges,
+        // but only let the selected item start background read-ahead.
+        loaded_track.stream_loader_controller.set_stream_mode();
         let audio_item = Box::new(loaded_track.audio_item.clone());
 
         self.send_event(PlayerEvent::TrackChanged { audio_item });
