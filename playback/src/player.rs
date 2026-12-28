@@ -108,6 +108,47 @@ static PLAYER_COUNTER: AtomicUsize = AtomicUsize::new(0);
 #[derive(Default)]
 struct Scrub {
     cancelled: AtomicBool,
+    active: std::sync::Mutex<Option<StreamLoaderController>>,
+}
+
+impl Scrub {
+    fn cancel(&self) {
+        let active = self.active.lock().unwrap();
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(stream) = active.as_ref() {
+            stream.interrupt_reads(true);
+        }
+    }
+
+    fn begin(&self, state: &PlayerState) -> bool {
+        let mut active = self.active.lock().unwrap();
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        if let PlayerState::Playing {
+            stream_loader_controller,
+            ..
+        }
+        | PlayerState::Paused {
+            stream_loader_controller,
+            ..
+        } = state
+        {
+            *active = Some(stream_loader_controller.clone());
+        }
+        true
+    }
+
+    fn finish(&self) -> bool {
+        let mut active = self.active.lock().unwrap();
+        let cancelled = self.cancelled.load(Ordering::Acquire);
+        if let Some(stream) = active.take() {
+            if cancelled {
+                stream.interrupt_reads(false);
+            }
+        }
+        cancelled
+    }
 }
 
 enum PlayerCommand {
@@ -556,23 +597,24 @@ impl Player {
                 PlayerCommand::Scrub(_, seek) => Some(seek.clone()),
                 _ => None,
             };
-            if next.is_some()
+            let supersedes = next.is_some()
                 || matches!(
                     cmd,
                     PlayerCommand::Load {
                         replace_buffer: true,
                         ..
                     }
-                )
-            {
+                );
+            // Publish the successor before waking the old reader. It must be
+            // visible when the player returns to polling commands.
+            if let Err(e) = commands.send(cmd) {
+                error!("Player Commands Error: {e}");
+            } else if supersedes {
                 if let Some(seek) = previous.as_ref() {
-                    seek.cancelled.store(true, Ordering::Release);
+                    seek.cancel();
                 }
             }
             *previous = next;
-            if let Err(e) = commands.send(cmd) {
-                error!("Player Commands Error: {e}");
-            }
         }
     }
 
@@ -2225,6 +2267,7 @@ impl PlayerInternal {
         &mut self,
         track_id: SpotifyUri,
         play_request_id_option: Option<u64>,
+        replace_buffer: bool,
         play: bool,
         position_ms: u32,
     ) -> PlayerResult {
@@ -2301,7 +2344,9 @@ impl PlayerInternal {
         {
             if *current_track_id == track_id {
                 // we can use the current decoder. Ensure it's at the correct position.
-                if position_ms != *stream_position_ms {
+                // An interrupted scrub can leave the decoder away from its
+                // last reported position. Explicit replay must reposition.
+                if replace_buffer || position_ms != *stream_position_ms {
                     // This may be blocking.
                     *stream_position_ms = decoder.seek(position_ms)?;
                 }
@@ -2488,7 +2533,7 @@ impl PlayerInternal {
         }
     }
 
-    fn handle_command_seek(&mut self, position_ms: u32) -> PlayerResult {
+    fn handle_command_seek(&mut self, position_ms: u32, scrub: Option<&Scrub>) -> PlayerResult {
         // Serialize the cut with writes. Discarding from the caller after
         // enqueueing the command could also erase the first post-seek PCM.
         if matches!(
@@ -2512,13 +2557,18 @@ impl PlayerInternal {
             return self.handle_command_load(
                 track_id.clone(),
                 Some(play_request_id),
+                false,
                 start_playback,
                 position_ms,
             );
         }
 
         if let Some(decoder) = self.state.decoder() {
-            match decoder.seek(position_ms) {
+            let result = decoder.seek(position_ms);
+            if scrub.is_some_and(|s| s.cancelled.load(Ordering::Acquire)) {
+                return Ok(());
+            }
+            match result {
                 Ok(new_position_ms) => {
                     if let PlayerState::Playing {
                         ref mut stream_position_ms,
@@ -2575,15 +2625,18 @@ impl PlayerInternal {
                 if replace_buffer {
                     self.sink.discard_pending();
                 }
-                self.handle_command_load(track_id, None, play, position_ms)?;
+                self.handle_command_load(track_id, None, replace_buffer, play, position_ms)?;
             }
 
             PlayerCommand::Preload { track_id } => self.handle_command_preload(track_id),
 
-            PlayerCommand::Seek(position_ms) => self.handle_command_seek(position_ms)?,
+            PlayerCommand::Seek(position_ms) => self.handle_command_seek(position_ms, None)?,
             PlayerCommand::Scrub(position, seek) => {
-                if !seek.cancelled.load(Ordering::Acquire) {
-                    self.handle_command_seek(position)?;
+                if seek.begin(&self.state) {
+                    let result = self.handle_command_seek(position, Some(&seek));
+                    if !seek.finish() {
+                        result?;
+                    }
                 }
             }
 

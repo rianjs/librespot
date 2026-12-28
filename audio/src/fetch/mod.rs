@@ -230,6 +230,9 @@ impl StreamLoaderController {
                 .download_status
                 .lock()
                 .expect(DOWNLOAD_STATUS_POISON_MSG);
+            if download_status.interrupted {
+                return Err(AudioFileError::Channel.into());
+            }
             let wait = wait.min(range.length);
             if download_status
                 .downloaded
@@ -259,7 +262,7 @@ impl StreamLoaderController {
                     .downloaded
                     .contained_length_from_value(range.start)
             {
-                if download_status.closed {
+                if download_status.closed || download_status.interrupted {
                     return Err(AudioFileError::Channel.into());
                 }
                 let (new_download_status, wait_result) = shared
@@ -323,6 +326,22 @@ impl StreamLoaderController {
         }
     }
 
+    /// Interrupt decoder waits during a superseded seek. The player clears
+    /// this before reusing the same stream. Keep completed ranges and permit
+    /// downloads to continue until the next position is known.
+    pub fn interrupt_reads(&self, interrupted: bool) {
+        if let Some(shared) = &self.stream_shared {
+            let mut status = shared
+                .download_status
+                .lock()
+                .expect(DOWNLOAD_STATUS_POISON_MSG);
+            status.interrupted = interrupted;
+            if interrupted {
+                shared.cond.notify_all();
+            }
+        }
+    }
+
     pub fn close(&self) {
         // terminate stream loading and don't load any more data for this file.
         if let Some(shared) = &self.stream_shared {
@@ -352,6 +371,7 @@ struct AudioFileDownloadStatus {
     requested: RangeSet,
     failures: u64,
     closed: bool,
+    interrupted: bool,
     downloaded: RangeSet,
 }
 
@@ -366,6 +386,7 @@ impl AudioFileDownloadStatus {
             downloaded: RangeSet::new(),
             failures: 0,
             closed: false,
+            interrupted: false,
         }
     }
 }
@@ -646,6 +667,12 @@ impl Read for AudioFileStreaming {
             .lock()
             .expect(DOWNLOAD_STATUS_POISON_MSG);
 
+        if download_status.interrupted {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                AudioFileError::Channel,
+            ));
+        }
         // The loader splits around any disjoint requests under its own lock.
         // Sequential decoder reads usually need no work at all.
         let covered = download_status
@@ -678,7 +705,7 @@ impl Read for AudioFileStreaming {
         let mut failures = download_status.failures;
         let mut retried = false;
         while !download_status.downloaded.contains(offset) {
-            if download_status.closed {
+            if download_status.closed || download_status.interrupted {
                 // Interrupted would make read_exact retry forever.
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -824,6 +851,7 @@ mod tests {
                 download_status: Mutex::new(AudioFileDownloadStatus {
                     failures: 0,
                     closed: false,
+                    interrupted: false,
                     requested: downloaded.clone(),
                     downloaded,
                 }),
@@ -887,6 +915,60 @@ mod tests {
             io::ErrorKind::BrokenPipe
         );
         assert!(ctl.fetch_next_and_wait(64, 4).is_err());
+    }
+
+    #[test]
+    fn superseding_a_seek_wakes_reader_and_resume_waits_without_closing_the_stream() {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(b"abcd").unwrap();
+        let mut reader = stream(&file, 4);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        reader.stream_loader_command_tx = tx;
+        let shared = reader.shared.clone();
+        let range = Range::new(0, 4);
+        shared
+            .download_status
+            .lock()
+            .unwrap()
+            .downloaded
+            .subtract_range(&range);
+        let mut audio = AudioFile::Streaming(reader);
+        let ctl = audio.get_stream_loader_controller().unwrap();
+        let blocked = std::thread::spawn(move || {
+            assert_eq!(
+                audio.read_exact(&mut [0; 4]).unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            audio
+        });
+        assert!(matches!(
+            rx.blocking_recv(),
+            Some(StreamLoaderCommand::Prioritize(0))
+        ));
+        ctl.interrupt_reads(true);
+        let mut audio = blocked.join().unwrap();
+        ctl.interrupt_reads(false);
+
+        let resume = ctl.clone();
+        let waiting = std::thread::spawn(move || resume.fetch_next_and_wait(4, 4));
+        assert!(matches!(
+            rx.blocking_recv(),
+            Some(StreamLoaderCommand::Buffer { wait: 4, .. })
+        ));
+        ctl.interrupt_reads(true);
+        assert!(waiting.join().unwrap().is_err());
+        assert!(ctl.fetch_next_and_wait(4, 4).is_err());
+        ctl.interrupt_reads(false);
+        shared
+            .download_status
+            .lock()
+            .unwrap()
+            .downloaded
+            .add_range(&range);
+        ctl.fetch_next_and_wait(4, 4).unwrap();
+        let mut buf = [0; 4];
+        audio.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"abcd");
     }
 
     #[test]
