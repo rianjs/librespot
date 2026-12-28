@@ -25,7 +25,7 @@ impl Range {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RangeSet {
     ranges: Vec<Range>,
 }
@@ -45,6 +45,26 @@ impl RangeSet {
         RangeSet {
             ranges: Vec::<Range>::new(),
         }
+    }
+
+    /// Remove the next pending interval at or beyond the cursor,
+    /// wrapping around if only older data remains. A distant seek leaves
+    /// the prefix in the set for eventual cache completion.
+    pub(crate) fn take_next(&mut self, cursor: usize, minimum: usize) -> Option<Range> {
+        if self.ranges.is_empty() {
+            return None;
+        }
+        let i = self.ranges.partition_point(|range| range.end() <= cursor);
+        if i == self.ranges.len() {
+            return Some(self.ranges.remove(0));
+        }
+        let range = &mut self.ranges[i];
+        if cursor > range.start && cursor - range.start >= minimum {
+            let tail = Range::new(cursor, range.end() - cursor);
+            range.length = cursor - range.start;
+            return Some(tail);
+        }
+        Some(self.ranges.remove(i))
     }
 
     pub fn len(&self) -> usize {
@@ -203,6 +223,33 @@ impl RangeSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draining_at_changing_cursors_returns_each_reserved_byte_once() {
+        for mask in 0..256 {
+            for first in 0..=8 {
+                for minimum in [0, 1, 3, 16] {
+                    let mut queued = RangeSet::new();
+                    for bit in (0..8).rev() {
+                        if mask & (1 << bit) != 0 {
+                            queued.add_range(&Range::new(bit, 1));
+                        }
+                    }
+                    let mut remaining = mask;
+                    let mut cursor = first;
+                    while let Some(range) = queued.take_next(cursor, minimum) {
+                        assert!(range.length > 0 && range.end() <= 8);
+                        for bit in range.start..range.end() {
+                            assert_ne!(remaining & (1 << bit), 0);
+                            remaining &= !(1 << bit);
+                        }
+                        cursor = (cursor + 5) % 9;
+                    }
+                    assert_eq!(remaining, 0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn gaps_cover_only_missing_bytes_in_every_window() {

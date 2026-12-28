@@ -1,6 +1,5 @@
 use std::{
     cmp::{max, min},
-    collections::VecDeque,
     io::{Seek, SeekFrom, Write},
     sync::Arc,
     time::{Duration, Instant},
@@ -15,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use librespot_core::{Error, http_client::HttpClient, session::Session};
 
-use crate::range_set::Range;
+use crate::range_set::{Range, RangeSet};
 
 use super::{
     AudioFetchParams, AudioFileError, AudioFileResult, AudioFileShared, StreamLoaderCommand,
@@ -240,7 +239,7 @@ async fn download(
 
 #[derive(Default)]
 struct DownloadQueue {
-    pending: VecDeque<Range>,
+    pending: RangeSet,
     priority: Option<usize>,
     active: Option<Range>,
     interrupt: Option<oneshot::Sender<()>>,
@@ -250,37 +249,15 @@ impl DownloadQueue {
     // Split a distant seek out of a queued range. Preserve the skipped prefix
     // for later cache completion without downloading any published bytes twice.
     fn next(&mut self, minimum: usize, cursor: Option<usize>) -> Option<Range> {
-        let demand = self.priority.and_then(|pos| {
-            self.pending
-                .iter()
-                .position(|r| r.start <= pos && pos < r.end())
-                .map(|index| (index, pos))
-        });
-        // After an explicit demand is satisfied, finish buffering the
-        // new position before returning to pre-seek reservations.
-        let selection = demand.or_else(|| {
-            let pos = cursor?;
-            self.pending
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.end() > pos)
-                .min_by_key(|(_, r)| r.start)
-                .map(|(index, _)| (index, pos))
-        });
-        let Some((index, pos)) = selection else {
-            return self.pending.pop_front();
+        // Explicit demand takes precedence over opportunistic read-ahead.
+        let start = match self.priority {
+            Some(pos) if self.pending.contains(pos) => {
+                self.priority = None;
+                pos
+            }
+            _ => cursor.unwrap_or(0),
         };
-
-        let range = self.pending.remove(index)?;
-        if demand.is_some() {
-            self.priority = None;
-        }
-        if pos > range.start && pos - range.start >= minimum {
-            self.pending
-                .push_back(Range::new(range.start, pos - range.start));
-            return Some(Range::new(pos, range.end() - pos));
-        }
-        Some(range)
+        self.pending.take_next(start, minimum)
     }
 }
 
@@ -336,11 +313,7 @@ impl AudioFileFetch {
                 {
                     self.queue.priority = None;
                 } else if (pos >= active.start && pos < active.end())
-                    || self
-                        .queue
-                        .pending
-                        .iter()
-                        .any(|r| r.start <= pos && pos < r.end())
+                    || self.queue.pending.contains(pos)
                 {
                     if let Some(tx) = self.queue.interrupt.take() {
                         let _ = tx.send(());
@@ -348,7 +321,9 @@ impl AudioFileFetch {
                 }
             }
         } else {
-            let cursor = (self.queue.pending.len() > 1 && self.shared.is_download_streaming())
+            let cursor = self
+                .shared
+                .is_download_streaming()
                 .then(|| self.shared.read_position());
             let Some(range) = self.queue.next(self.params.minimum_download_size, cursor) else {
                 return Ok(());
@@ -404,10 +379,12 @@ impl AudioFileFetch {
         }
         // Every byte in the window was either requested already or is now
         // queued. Reserve it once, after borrowing the set to find holes.
-        let pending = &mut self.queue.pending;
-        let before = pending.len();
-        pending.extend(download_status.requested.gaps(window));
-        if pending.len() != before {
+        let mut reserved = false;
+        for gap in download_status.requested.gaps(window) {
+            self.queue.pending.add_range(&gap);
+            reserved = true;
+        }
+        if reserved {
             download_status.requested.add_range(&window);
         }
         Ok(())
@@ -518,7 +495,7 @@ impl AudioFileFetch {
                 self.queue.active = None;
                 self.queue.interrupt = None;
                 match remainder {
-                    Ok(Some(range)) => self.queue.pending.push_back(range),
+                    Ok(Some(range)) => self.queue.pending.add_range(&range),
                     Ok(None) => {}
                     // Only a waiting reader should retry a failed range.
                     Err(_) => return Ok(ControlFlow::SkipPrefetch),
@@ -782,13 +759,37 @@ mod tests {
         fetch.download_range(2 * 65536, 5 * 65536, 0).unwrap();
         fetch.pre_fetch_more_data(65536).unwrap();
         fetch.pre_fetch_more_data(65536).unwrap();
-        let ranges: Vec<_> = fetch
-            .queue
-            .pending
-            .iter()
-            .map(|r| (r.start, r.length))
-            .collect();
-        assert_eq!(ranges, [(3 * 65536, 65536), (5 * 65536, 65536), (0, 65536)]);
+        for start in [3 * 65536, 5 * 65536, 0] {
+            let range = fetch.queue.next(65536, Some(2 * 65536)).unwrap();
+            assert_eq!((range.start, range.length), (start, 65536));
+        }
+        assert!(fetch.queue.next(65536, None).is_none());
+    }
+
+    fn queued(ranges: impl IntoIterator<Item = Range>) -> RangeSet {
+        let mut pending = RangeSet::new();
+        for range in ranges {
+            pending.add_range(&range);
+        }
+        pending
+    }
+
+    #[test]
+    fn adjacent_reservations_merge_but_never_bridge_published_audio() {
+        let mut queue = DownloadQueue {
+            pending: queued([
+                Range::new(300, 100),
+                Range::new(100, 100),
+                Range::new(200, 100),
+                Range::new(401, 50),
+            ]),
+            ..Default::default()
+        };
+        for (start, length) in [(100, 300), (401, 50)] {
+            let range = queue.next(64, Some(100)).unwrap();
+            assert_eq!((range.start, range.length), (start, length));
+        }
+        assert!(queue.next(64, None).is_none());
     }
 
     #[tokio::test]
@@ -804,7 +805,7 @@ mod tests {
         let (tx, mut rx) = oneshot::channel();
         let mut fetch = AudioFileFetch {
             queue: DownloadQueue {
-                pending: VecDeque::from([Range::new(65_536, 131_072)]),
+                pending: queued([Range::new(65_536, 131_072)]),
                 active: Some(Range::new(196_608, 327_680)),
                 interrupt: Some(tx),
                 priority: None,
@@ -829,13 +830,13 @@ mod tests {
         fetch.dispatch().unwrap();
         assert!(rx.try_recv().is_ok());
         assert_eq!(fetch.queue.priority, Some(65_536));
-        assert_eq!(fetch.queue.pending.len(), 1);
+        assert_eq!(fetch.queue.pending.len(), 131_072);
     }
 
     #[test]
     fn demand_then_playback_then_backfill_keeps_all_reserved_bytes() {
         let mut queue = DownloadQueue {
-            pending: VecDeque::from([
+            pending: queued([
                 Range::new(0, 100),
                 Range::new(900, 100),
                 Range::new(300, 300),
@@ -854,15 +855,15 @@ mod tests {
     #[test]
     fn seek_runs_before_backfill_and_preserves_the_unread_prefix() {
         let mut queue = DownloadQueue::default();
-        queue.pending.push_back(Range::new(0, 64));
-        queue.pending.push_back(Range::new(100, 400));
+        queue.pending.add_range(&Range::new(0, 64));
+        queue.pending.add_range(&Range::new(100, 400));
         queue.priority = Some(300);
         for (start, length) in [(300, 200), (0, 64), (100, 200)] {
             let range = queue.next(64, None).unwrap();
             assert_eq!((range.start, range.length), (start, length));
         }
         assert!(queue.next(64, None).is_none());
-        queue.pending.push_back(Range::new(100, 400));
+        queue.pending.add_range(&Range::new(100, 400));
         queue.priority = Some(101);
         assert_eq!(queue.next(64, None).unwrap().length, 400);
         assert!(queue.next(64, None).is_none());
