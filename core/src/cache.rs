@@ -1,9 +1,10 @@
 use std::{
     cmp::Reverse,
+    collections::HashSet,
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::SystemTime,
 };
 
@@ -93,7 +94,7 @@ impl SizeLimiter {
 struct FsSizeLimiter {
     // Order on-disk changes with accounting, including eviction of a path
     // that another worker is replacing. Cache hits only need the index lock.
-    mutation: Mutex<()>,
+    mutation: Mutex<HashSet<PathBuf>>,
     limiter: Mutex<SizeLimiter>,
 }
 
@@ -130,6 +131,7 @@ impl FsSizeLimiter {
         limiter: &mut SizeLimiter,
         path: &Path,
         inventory: &mut Option<&mut dyn FnMut(&Path)>,
+        staging: &HashSet<PathBuf>,
     ) -> io::Result<()> {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
@@ -143,7 +145,9 @@ impl FsSizeLimiter {
                     ));
                 }
                 if kind.is_dir() || kind.is_symlink() {
-                    Self::init_dir(limiter, &path, inventory)?;
+                    Self::init_dir(limiter, &path, inventory, staging)?;
+                } else if staging.contains(&path) {
+                    return Ok(());
                 } else if kind.is_file() {
                     let (access_time, size) = Self::get_metadata(&entry)?;
                     if let Some(visit) = inventory {
@@ -232,18 +236,90 @@ impl FsSizeLimiter {
     ) -> Result<Self, Error> {
         let mut limiter = SizeLimiter::new(limit);
 
-        if let Err(e) = Self::init_dir(&mut limiter, path, &mut inventory) {
+        if let Err(e) = Self::init_dir(&mut limiter, path, &mut inventory, &HashSet::new()) {
             if inventory.is_some() {
                 return Err(e.into());
             }
             warn!("Could not index audio cache {path:?}: {e}");
         }
         let cache = Self {
-            mutation: Mutex::new(()),
+            mutation: Mutex::default(),
             limiter: Mutex::new(limiter),
         };
         cache.prune()?;
         Ok(cache)
+    }
+}
+
+/// One directory across playback sessions. Outstanding publications keep
+/// the index alive, but an idle owner holds no inventory in memory.
+pub struct AudioCacheOwner {
+    path: PathBuf,
+    current: Mutex<Weak<FsSizeLimiter>>,
+}
+
+impl AudioCacheOwner {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            current: Mutex::default(),
+        }
+    }
+
+    /// Includes detached writers even after the playback session has closed.
+    pub fn active(&self) -> Option<Cache> {
+        let limiter = self
+            .current
+            .lock()
+            .expect(CACHE_LIMITER_POISON_MSG)
+            .upgrade()?;
+        Some(Cache {
+            credentials_location: None,
+            volume_location: None,
+            audio_location: Some(self.path.clone()),
+            size_limiter: Some(limiter),
+        })
+    }
+
+    /// Rebuild inventory under the same publication lock as surviving
+    /// writers. The visitor must not reenter this owner or mutate the cache.
+    pub fn open(&self, limit: u64, mut visit: impl FnMut(&Path)) -> Result<Cache, Error> {
+        let mut current = self.current.lock().expect(CACHE_LIMITER_POISON_MSG);
+        let Some(limiter) = current.upgrade() else {
+            let cache = Cache::new_audio_with_inventory(&self.path, limit, visit)?;
+            *current = Arc::downgrade(cache.size_limiter.as_ref().expect("bounded audio cache"));
+            return Ok(cache);
+        };
+        Cache::prepare_audio_directory(&self.path)?;
+        {
+            let staging = limiter.mutation.lock().expect(CACHE_LIMITER_POISON_MSG);
+            let mut next = SizeLimiter::new(limit);
+            let mut inventory: Option<&mut dyn FnMut(&Path)> = Some(&mut visit);
+            FsSizeLimiter::init_dir(&mut next, &self.path, &mut inventory, &staging)?;
+            *limiter.limiter.lock().expect(CACHE_LIMITER_POISON_MSG) = next;
+            limiter.prune()?;
+        }
+        Ok(Cache {
+            credentials_location: None,
+            volume_location: None,
+            audio_location: Some(self.path.clone()),
+            size_limiter: Some(limiter),
+        })
+    }
+}
+
+// Keep a copy visible to clears and reopens until the temporary file is
+// either published or removed, including on read errors and unwinding.
+struct StagingPath<'a> {
+    cache: &'a Cache,
+    path: PathBuf,
+}
+
+impl Drop for StagingPath<'_> {
+    fn drop(&mut self) {
+        if let Some(mut staging) = self.cache.mutation_guard() {
+            staging.remove(&self.path);
+        }
     }
 }
 
@@ -307,12 +383,7 @@ impl Cache {
         limit: u64,
         mut visit: impl FnMut(&Path),
     ) -> Result<Self, Error> {
-        fs::create_dir_all(path)?;
-        if fs::symlink_metadata(path)?.is_symlink() {
-            return Err(
-                io::Error::new(io::ErrorKind::InvalidData, "audio cache is a symlink").into(),
-            );
-        }
+        Self::prepare_audio_directory(path)?;
         let limiter = FsSizeLimiter::new(path, limit, Some(&mut visit))?;
         Ok(Self {
             credentials_location: None,
@@ -320,6 +391,22 @@ impl Cache {
             audio_location: Some(path.to_owned()),
             size_limiter: Some(Arc::new(limiter)),
         })
+    }
+
+    fn prepare_audio_directory(path: &Path) -> Result<(), Error> {
+        fs::create_dir_all(path)?;
+        if fs::symlink_metadata(path)?.is_symlink() {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "audio cache is a symlink").into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Skip active copy destinations during a live directory clear.
+    pub fn is_staging_file(&self, path: &Path) -> bool {
+        self.mutation_guard()
+            .is_some_and(|paths| paths.contains(path))
     }
 
     pub fn credentials(&self) -> Option<Credentials> {
@@ -429,7 +516,7 @@ impl Cache {
         Ok(path)
     }
 
-    fn mutation_guard(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+    fn mutation_guard(&self) -> Option<std::sync::MutexGuard<'_, HashSet<PathBuf>>> {
         self.size_limiter
             .as_ref()
             .map(|limiter| limiter.mutation.lock().expect(CACHE_LIMITER_POISON_MSG))
@@ -466,7 +553,20 @@ impl Cache {
     /// Stage beside the destination so readers never see a partial copy.
     pub fn save_file<F: Read>(&self, file: FileId, contents: &mut F) -> Result<PathBuf, Error> {
         let path = self.destination(file)?;
-        let mut staged = NamedTempFile::new_in(path.parent().ok_or(CacheError::Path)?)?;
+        let _registration;
+        let mut staged;
+        {
+            let mut staging = self.mutation_guard();
+            staged = NamedTempFile::new_in(path.parent().ok_or(CacheError::Path)?)?;
+            _registration = staging.as_mut().map(|paths| {
+                let stage = staged.path().to_owned();
+                paths.insert(stage.clone());
+                StagingPath {
+                    cache: self,
+                    path: stage,
+                }
+            });
+        }
         let size = io::copy(contents, &mut staged)?;
         let _guard = self.mutation_guard();
         staged.persist(&path).map_err(|e| e.error)?;
@@ -491,6 +591,36 @@ impl Cache {
 mod test {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn reopen_shares_the_new_limit_with_a_late_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = AudioCacheOwner::new(dir.path().to_owned());
+        let writer = owner.open(100, |_| {}).unwrap();
+        let current = owner.open(6, |_| {}).unwrap();
+        let old = writer
+            .save_file(FileId([1; 20]), &mut &b"late"[..])
+            .unwrap();
+        let new = current
+            .save_file(FileId([2; 20]), &mut &b"next"[..])
+            .unwrap();
+        assert_ne!(old.exists(), new.exists());
+        assert_eq!(
+            current
+                .size_limiter
+                .as_ref()
+                .unwrap()
+                .limiter
+                .lock()
+                .unwrap()
+                .in_use,
+            4
+        );
+        drop(current);
+        assert!(owner.active().is_some());
+        drop(writer);
+        assert!(owner.active().is_none());
+    }
 
     #[test]
     fn completed_download_replaces_only_after_success() {
