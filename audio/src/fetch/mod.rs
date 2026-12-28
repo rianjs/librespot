@@ -651,7 +651,21 @@ impl Read for AudioFileStreaming {
         let covered = download_status
             .requested
             .contained_length_from_value(offset);
-        if covered < length_to_request {
+        if !download_status.downloaded.contains(offset) {
+            // A sequential read may reach a gap behind older prefetches.
+            // Promote an existing reservation without extending it.
+            let command = if covered >= length_to_request {
+                StreamLoaderCommand::Prioritize(offset)
+            } else {
+                StreamLoaderCommand::Buffer {
+                    window: Range::new(offset, length_to_request),
+                    wait: 1,
+                }
+            };
+            self.stream_loader_command_tx
+                .send(command)
+                .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))?;
+        } else if covered < length_to_request {
             self.stream_loader_command_tx
                 .send(StreamLoaderCommand::Fetch(Range::new(
                     offset + covered,
@@ -694,10 +708,10 @@ impl Read for AudioFileStreaming {
                     }
                     retried = true;
                     self.stream_loader_command_tx
-                        .send(StreamLoaderCommand::Fetch(Range::new(
-                            offset,
-                            length_to_request,
-                        )))
+                        .send(StreamLoaderCommand::Buffer {
+                            window: Range::new(offset, length_to_request),
+                            wait: 1,
+                        })
                         .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))?;
                 }
             }
@@ -865,7 +879,7 @@ mod tests {
         let worker = std::thread::spawn(move || audio.read_exact(&mut [0; 4]));
         assert!(matches!(
             rx.blocking_recv(),
-            Some(StreamLoaderCommand::Fetch(_))
+            Some(StreamLoaderCommand::Buffer { wait: 1, .. })
         ));
         ctl.close();
         assert_eq!(
@@ -873,6 +887,40 @@ mod tests {
             io::ErrorKind::BrokenPipe
         );
         assert!(ctl.fetch_next_and_wait(64, 4).is_err());
+    }
+
+    #[test]
+    fn a_sequential_read_prioritizes_the_first_missing_byte_even_when_reserved() {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(b"abcd").unwrap();
+        let mut reader = stream(&file, 4);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        reader.stream_loader_command_tx = tx;
+        let shared = reader.shared.clone();
+        let tail = Range::new(2, 2);
+        shared
+            .download_status
+            .lock()
+            .unwrap()
+            .downloaded
+            .subtract_range(&tail);
+        let worker = std::thread::spawn(move || {
+            let mut buf = [0; 4];
+            reader.read_exact(&mut buf).unwrap();
+            buf
+        });
+        assert!(matches!(
+            rx.blocking_recv(),
+            Some(StreamLoaderCommand::Prioritize(2))
+        ));
+        shared
+            .download_status
+            .lock()
+            .unwrap()
+            .downloaded
+            .add_range(&tail);
+        shared.cond.notify_all();
+        assert_eq!(worker.join().unwrap(), *b"abcd");
     }
 
     #[test]
@@ -893,7 +941,11 @@ mod tests {
             }
             let worker = std::thread::spawn(move || {
                 for attempt in 0..2 {
-                    let Some(StreamLoaderCommand::Fetch(range)) = rx.blocking_recv() else {
+                    let Some(StreamLoaderCommand::Buffer {
+                        window: range,
+                        wait: 1,
+                    }) = rx.blocking_recv()
+                    else {
                         panic!("expected range request")
                     };
                     assert_eq!((range.start, range.length), (2, 2));
