@@ -11,7 +11,10 @@ use futures_util::{
     future::{BoxFuture, WeakShared},
 };
 
-use crate::{Error, FileId, SpotifyId, SpotifyUri, audio_key::AudioKey};
+use crate::{
+    Error, FileId, SpotifyId, SpotifyUri,
+    audio_key::{AudioKey, AudioKeyError},
+};
 
 #[derive(Default)]
 pub(crate) struct Requests {
@@ -107,8 +110,13 @@ where
         // their unused key and factory here, before returning to the caller.
         async move {
             request.await.map_err(|err| {
-                Arc::try_unwrap(err)
-                    .unwrap_or_else(|err| Error::new(err.kind, err.error.to_string()))
+                Arc::try_unwrap(err).unwrap_or_else(|err| {
+                    // All subscribers must be able to distinguish a refusal from a timeout.
+                    if let Some(key_error) = err.error.downcast_ref::<AudioKeyError>() {
+                        return Error::new(err.kind, key_error.clone());
+                    }
+                    Error::new(err.kind, err.error.to_string())
+                })
             })
         }
     }

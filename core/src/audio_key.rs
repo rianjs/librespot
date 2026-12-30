@@ -10,7 +10,7 @@ use crate::{Error, FileId, SpotifyId, packet::PacketType, util::SeqGenerator};
 #[derive(Debug, Hash, PartialEq, Eq, Copy, Clone)]
 pub struct AudioKey(pub [u8; 16]);
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum AudioKeyError {
     #[error("audio key error")]
     AesKey,
@@ -192,6 +192,35 @@ mod tests {
         assert_eq!(another.await.unwrap(), AudioKey([1; 16]));
         drop((fresh, other_file, other_track));
         assert!(keys.lock(|inner| inner.pending.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn every_subscriber_can_identify_a_refusal_and_retry_fresh() {
+        let session = Session::new(Default::default(), None);
+        let mut packets = session.capture_packets();
+        let keys = session.audio_key();
+        let start = || {
+            let mut request = Box::pin(keys.request(SpotifyId { id: 1 }, FileId([1; 20])));
+            assert!(request.as_mut().now_or_never().is_none());
+            request
+        };
+        let first = start();
+        let second = start();
+        let (_, packet) = packets.try_recv().unwrap();
+        assert!(packets.is_empty());
+        let mut reply = packet[packet.len() - 6..packet.len() - 2].to_vec();
+        reply.extend([0, 1]);
+        keys.dispatch(PacketType::AesKeyError, reply.into())
+            .unwrap();
+        for request in [first, second] {
+            let err = request.await.unwrap_err();
+            assert!(matches!(
+                err.error.downcast_ref::<AudioKeyError>(),
+                Some(AudioKeyError::AesKey)
+            ));
+        }
+        let _fresh = start();
+        assert_eq!(packets.len(), 1);
     }
 
     #[tokio::test]

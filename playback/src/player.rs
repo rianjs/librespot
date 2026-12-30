@@ -1235,6 +1235,26 @@ async fn prepare_audio<T>(
     Ok((file, key))
 }
 
+// Without a key, avoid probing an entire stream of ciphertext for MP3 frames.
+// Inspect the payload after removing Spotify's custom Ogg page.
+fn plausible_plaintext(file: &mut (impl Read + Seek), format: AudioFileFormat) -> io::Result<bool> {
+    let mut header = [0; 4];
+    file.read_exact(&mut header)?;
+    file.rewind()?;
+    if AudioFiles::is_ogg_vorbis(format) {
+        return Ok(&header == b"OggS");
+    }
+    if AudioFiles::is_mp3(format) {
+        return Ok(header.starts_with(b"ID3")
+            || (header[0] == 0xff
+                && header[1] & 0xe6 == 0xe2
+                && header[1] & 0x18 != 0x08
+                && header[2] & 0xf0 != 0xf0
+                && header[2] & 0x0c != 0x0c));
+    }
+    Ok(true)
+}
+
 // The unencrypted fallback can fail on perfectly valid ciphertext when
 // the key service is unavailable. Retrying the download cannot fix that.
 fn retry_cached_decode(is_cached: bool, key_available: bool) -> bool {
@@ -1449,7 +1469,7 @@ impl PlayerTrackLoader {
                 (0, None)
             };
 
-            let audio_file = match Subfile::new(
+            let mut audio_file = match Subfile::new(
                 decrypted_file,
                 offset,
                 stream_loader_controller.len() as u64,
@@ -1460,6 +1480,20 @@ impl PlayerTrackLoader {
                     return None;
                 }
             };
+
+            if !key_available {
+                match plausible_plaintext(&mut audio_file, format) {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        warn!("No audio key and no recognizable {format:?} header");
+                        return None;
+                    }
+                    Err(e) => {
+                        warn!("Unable to inspect audio header without a key: {e}");
+                        return None;
+                    }
+                }
+            }
 
             let mut symphonia_decoder = |audio_file, format| {
                 SymphoniaDecoder::open(audio_file, format, is_ogg_vorbis.then_some(&self.vorbis))
@@ -3515,6 +3549,24 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), prepare_audio(open, request)).await;
         assert!(result.unwrap().is_err());
         assert!(reply.is_closed());
+    }
+
+    #[test]
+    fn plaintext_probe_checks_the_payload_and_rewinds_it() {
+        use AudioFileFormat::{MP3_320, OGG_VORBIS_160};
+        for (format, header, expected) in [
+            (OGG_VORBIS_160, *b"OggS", true),
+            (MP3_320, *b"ID3a", true),
+            (MP3_320, [0xff, 0xfb, 0x90, 0x00], true),
+            (MP3_320, [0xff; 4], false),
+            (OGG_VORBIS_160, [0x42; 4], false),
+            (MP3_320, [0x42; 4], false),
+        ] {
+            let data = [b"prefix".as_slice(), &header].concat();
+            let mut file = Subfile::new(io::Cursor::new(data), 6, 10).unwrap();
+            assert_eq!(plausible_plaintext(&mut file, format).unwrap(), expected);
+            assert_eq!(file.stream_position().unwrap(), 0);
+        }
     }
 
     #[tokio::test]
